@@ -129,6 +129,72 @@ float iCyl2(vec2 o2, vec2 d2, float r) {
     return (-b - sqrt(h)) / a;
 }
 
+
+// ---------------- player ship ----------------
+// An original little rail-skiff built from analytic parts in the ship's own frame (+X right, +Y up,
+// -Z forward): hull ellipsoid, glass canopy, two chrome engine pods with glowing exhausts, wings, and
+// the rail barrel under the nose. Scaled to sit inside the 1.3-unit hitbox sphere.
+vec3 qrotv(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+vec3 qinvv(vec4 q, vec3 v) { return qrotv(vec4(-q.xyz, q.w), v); }
+
+float iEllipsoid(vec3 ro, vec3 rd, vec3 c, vec3 r, out vec3 n) {
+    vec3 o = (ro - c) / r, d = rd / r;
+    float a = dot(d, d), b = dot(o, d), cc = dot(o, o) - 1.0;
+    float h = b * b - a * cc;
+    if (h < 0.0) return -1.0;
+    float t = (-b - sqrt(h)) / a;
+    n = normalize((ro + rd * t - c) / (r * r));
+    return t;
+}
+float iCapsule(vec3 ro, vec3 rd, vec3 pa, vec3 pb, float r, out vec3 n) {
+    vec3 ba = pb - pa, oa = ro - pa;
+    float baba = dot(ba, ba), bard = dot(ba, rd), baoa = dot(ba, oa), rdoa = dot(rd, oa), oaoa = dot(oa, oa);
+    float a = baba - bard * bard, b = baba * rdoa - baoa * bard, c = baba * oaoa - baoa * baoa - r * r * baba;
+    float h = b * b - a * c;
+    float t = -1.0;
+    if (h >= 0.0) {
+        t = (-b - sqrt(h)) / a;
+        float y = baoa + t * bard;
+        if (y > 0.0 && y < baba) { n = (oa + t * rd - ba * y / baba) / r; return t; }
+        vec3 oc = y <= 0.0 ? oa : ro - pb;
+        b = dot(rd, oc);
+        c = dot(oc, oc) - r * r;
+        h = b * b - c;
+        if (h > 0.0) { t = -b - sqrt(h); n = (oc + t * rd) / r; return t; }
+    }
+    return -1.0;
+}
+
+#define SHIP_SCALE 0.82
+// returns local hit distance; part ids: 0 hull, 1 canopy, 2 pod, 3 exhaust, 4 wing, 5 barrel, 6 muzzle
+float iShip(vec3 roW, vec3 rdW, vec3 c, vec4 q, out vec3 nW, out float part) {
+    vec3 ro = qinvv(q, roW - c) / SHIP_SCALE, rd = qinvv(q, rdW);
+    float best = 1e30;
+    vec3 bn = vec3(0), n;
+    float t;
+    part = 0.0;
+    t = iEllipsoid(ro, rd, vec3(0), vec3(0.62, 0.45, 1.15), n);
+    if (t > 0.0 && t < best) { best = t; bn = n; part = 0.0; }
+    t = iSphere(ro, rd, vec3(0, 0.26, -0.42), 0.36);
+    if (t > 0.0 && t < best) { best = t; bn = normalize(ro + rd * t - vec3(0, 0.26, -0.42)); part = 1.0; }
+    for (int side = -1; side <= 1; side += 2) {
+        float x = float(side) * 1.02;
+        t = iCapsule(ro, rd, vec3(x, -0.08, 0.62), vec3(x, -0.08, -0.55), 0.27, n);
+        if (t > 0.0 && t < best) { best = t; bn = n; part = n.z > 0.55 ? 3.0 : 2.0; }
+        vec3 wn;
+        t = iBox(ro, rd, vec3(float(side) * 0.62, -0.08, 0.12), vec3(0.4, 0.05, 0.34), wn);
+        if (t > 0.0 && t < best) { best = t; bn = wn; part = 4.0; }
+        // tail fins
+        t = iBox(ro, rd, vec3(float(side) * 1.02, 0.25, 0.42), vec3(0.03, 0.22, 0.16), wn);
+        if (t > 0.0 && t < best) { best = t; bn = wn; part = 4.0; }
+    }
+    t = iCapsule(ro, rd, vec3(0, -0.42, 0.3), vec3(0, -0.42, -1.3), 0.09, n);
+    if (t > 0.0 && t < best) { best = t; bn = n; part = n.z < -0.6 ? 6.0 : 5.0; }
+    if (best >= 1e29) return -1.0;
+    nW = normalize(qrotv(q, bn));
+    return best * SHIP_SCALE;
+}
+
 // ---------------- periodic grid traversal ----------------
 // The cube is split into GN^3 sub-cells, each with bitmasks of the objects that overlap it (built on the
 // CPU every frame, already wrapped). A 3D DDA walks the ray through unwrapped sub-cell coordinates and
@@ -164,11 +230,30 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
                     int i = w * 32 + b;
                     vec4 s = S.spheres[i];
                     vec3 c = s.xyz + L * round((sc - s.xyz) / L);
+                    int mat = int(S.smat[i].w);
+                    if (mat == MAT_PLAYER) {
+                        // the camera sits inside its own ship: skip that one image, keep all the others
+                        if (dot(ro - c, ro - c) < s.w * s.w) continue;
+                        if (iSphere(ro, rd, c, s.w) < 0.0) continue;
+                        vec3 sn;
+                        float part;
+                        float t = iShip(ro, rd, c, S.sext[i], sn, part);
+                        if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
+                            h.t = t;
+                            h.n = sn;
+                            h.mat = MAT_PLAYER;
+                            h.col = S.smat[i].rgb;
+                            h.ext = vec4(part, fract(S.smat[i].w) * 2.0, 0.0, 0.0);
+                            h.center = c;
+                            found = true;
+                        }
+                        continue;
+                    }
                     float t = iSphere(ro, rd, c, s.w);
                     if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
                         h.t = t;
                         h.n = normalize(ro + rd * t - c);
-                        h.mat = int(S.smat[i].w);
+                        h.mat = mat;
                         h.col = S.smat[i].rgb;
                         h.ext = S.sext[i];
                         h.center = c;
@@ -298,22 +383,22 @@ Surf material(Hit h, vec3 pu, vec3 rd) {
     } else if (h.mat == MAT_EMISSIVE) {
         s.emit = h.col * 2.2; s.diffuse = 0.0; s.refl = 0.0; s.spec = 0.0;
     } else if (h.mat == MAT_PLAYER) {
-        vec3 f = h.ext.xyz;
-        float fd = dot(h.n, f);
-        s.refl = 0.3; s.spec = 1.0; s.shin = 140.0;
-        if (fd > 0.55) {
-            // visor: dark glass with a glowing rim
-            s.albedo = vec3(0.02, 0.03, 0.05);
-            s.refl = 0.65;
-            s.emit = h.col * smoothstep(0.55, 0.62, fd) * (1.0 - smoothstep(0.62, 0.7, fd)) * 3.0;
-        } else {
-            // equator stripe in team colour, white shell
-            vec3 up = normalize(cross(f, abs(f.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
-            float band = abs(dot(h.n, up));
-            s.albedo = band < 0.18 ? h.col * 1.2 : mix(vec3(0.92), h.col, 0.25);
-            if (band < 0.18) s.emit = h.col * 0.35;
+        int part = int(h.ext.x + 0.5);
+        float glow = h.ext.y;
+        if (part == 0) {        // hull: glossy enamel in the team colour
+            s.albedo = h.col * 0.8;
+            s.refl = 0.06; s.spec = 1.0; s.shin = 110.0;
+        } else if (part == 1) { // canopy: dark tinted glass
+            s.albedo = vec3(0.03, 0.05, 0.08); s.refl = 0.7; s.spec = 1.0; s.shin = 300.0;
+            s.emit = h.col * 0.25;
+        } else if (part == 2 || part == 5) { // chrome pods and barrel
+            s.albedo = vec3(0.85, 0.87, 0.92); s.refl = 0.85; s.spec = 1.0; s.shin = 200.0; s.diffuse = 0.1;
+        } else if (part == 3 || part == 6) { // exhausts and muzzle glow in team colour
+            s.albedo = h.col; s.emit = h.col * 1.1; s.refl = 0.0; s.spec = 0.0; s.diffuse = 0.2;
+        } else {                // wings and fins: pearl white
+            s.albedo = vec3(0.9, 0.9, 0.86); s.refl = 0.08; s.spec = 0.9; s.shin = 90.0;
         }
-        if (h.ext.w > 0.5) s.emit += h.col * 0.8 * h.ext.w; // spawn shimmer
+        if (glow > 0.01) s.emit += h.col * 0.9 * glow; // spawn shimmer
     }
     return s;
 }
@@ -448,7 +533,7 @@ void main() {
             } else {
                 rc = fogged(skyColor(rr, true), rr, rmax + h.t);
             }
-            bool metal = h.mat == MAT_CHROME || h.mat == MAT_GOLD || h.mat == MAT_LATTICE;
+            bool metal = h.mat == MAT_CHROME || h.mat == MAT_GOLD || h.mat == MAT_LATTICE || (h.mat == MAT_PLAYER && s.refl > 0.8);
             col = mix(col, rc * (metal ? s.albedo : vec3(1)), clamp(fres, 0.0, 1.0));
         }
         col = fogged(col, rd, h.t);

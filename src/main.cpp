@@ -121,7 +121,13 @@ static void build_scene(const View &view, int rw, int rh, int ow, int oh, int qu
         const Player &p = G.pl[i];
         if (!p.active || !p.alive) continue;
         if (i == G.me) S.hud[3] = ns;
-        addS(p.pos, PLAYER_R, p.col, MAT_PLAYER, qfwd(p.rot), p.spawnGlow);
+        // ships: bounding radius for the grid, orientation quaternion in ext, spawn glow in the
+        // fractional part of the material id
+        if (ns >= MAXS) break;
+        set4(S.spheres[ns], p.pos, PLAYER_R + 0.15f);
+        set4(S.smat[ns], p.col, (float)MAT_PLAYER + 0.49f * clampf(p.spawnGlow, 0, 1));
+        S.sext[ns][0] = p.rot.x; S.sext[ns][1] = p.rot.y; S.sext[ns][2] = p.rot.z; S.sext[ns][3] = p.rot.w;
+        ns++;
     }
     S.counts[0] = ns;
     for (int i = 0; i < G.nBoxes; i++) {
@@ -180,7 +186,8 @@ int main(int argc, char **argv) {
     const char *shot = NULL;
     const char *connectTo = NULL;
     const char *playerName = "Player";
-    bool netbot = false;  // test: a scripted client that flies and fires
+    bool netbot = false;
+    int follow = -1;      // screenshot helper: chase camera on player N  // test: a scripted client that flies and fires
     bool havePos = false, haveLook = false;
     v3 shotPos, shotLook;
     for (int i = 1; i < argc; i++) {
@@ -201,6 +208,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-connect") && more) connectTo = argv[++i];
         else if (!strcmp(a, "-name") && more) playerName = argv[++i];
         else if (!strcmp(a, "-netbot")) netbot = true;
+        else if (!strcmp(a, "-follow") && more) follow = atoi(argv[++i]);
         else if (!strcmp(a, "-pos") && i + 3 < argc) {
             shotPos = v3((float)atof(argv[i + 1]), (float)atof(argv[i + 2]), (float)atof(argv[i + 3]));
             havePos = true; i += 3;
@@ -286,7 +294,12 @@ int main(int argc, char **argv) {
         float zt = (in.down[K_MOUSE2] && controlMe) ? 1.0f : 0.0f;
         zoom += (zt - zoom) * (1.0f - expf(-dt * 14.0f));
         View view;
-        if (spectate) view = specView;
+        if (spectate && follow >= 0 && follow < G.nPl && G.pl[follow].active) {
+            const Player &f = G.pl[follow];
+            view.pos = wrap(f.pos - qfwd(f.rot) * 3.2f + qup(f.rot) * 1.1f + qright(f.rot) * 1.6f);
+            view.rot = qlook(nearest_delta(view.pos, f.pos), qup(f.rot));
+            view.fovX = 75 * PI / 180;
+        } else if (spectate) view = specView;
         else {
             view.pos = connectTo && me.alive ? wrap(me.pos + me.vel * client_pending_dt()) : me.pos;
             view.rot = me.rot;
