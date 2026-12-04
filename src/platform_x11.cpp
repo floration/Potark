@@ -1,6 +1,6 @@
 // Linux platform layer. Xlib, Vulkan and ALSA are loaded at runtime with dlopen, so building
 // needs only a C++ compiler and the Vulkan headers (no X11/ALSA development packages).
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(POTARK_X11_CHECK)
 #include "platform.h"
 #include <dlfcn.h>
 #include <time.h>

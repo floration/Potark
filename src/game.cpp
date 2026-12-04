@@ -67,12 +67,14 @@ static void build_map() {
 }
 
 // Moving spheres: spirals and orbits. Every image in the lattice moves with them.
-static void update_movers(float t) {
+static void update_movers(double td) {
+    // wrap the clock per motion so float precision holds for days of uptime
+    auto ph = [&](double rate, double period) { return (float)fmod(td * rate, period); };
     int n = 0;
     // helix A: rides up the Y axis around the deck and wraps from the top face to the bottom face
     for (int i = 0; i < 8; i++) {
-        float y = fmodf(i * CELL / 8 + t * 5.0f, CELL);
-        float a = 2 * PI * y / CELL + t * 0.25f;
+        float y = fmodf(i * CELL / 8 + ph(5.0, CELL), CELL);
+        float a = 2 * PI * y / CELL + ph(0.25, 2 * PI);
         SphereObj &s = G.movers[n++];
         v3 np(32 + 17 * cosf(a), y, 32 + 17 * sinf(a));
         s.vel = v3();
@@ -80,22 +82,22 @@ static void update_movers(float t) {
     }
     // helix B: a tight double spiral of chrome beads along -X
     for (int i = 0; i < 8; i++) {
-        float x = fmodf(i * CELL / 8 - t * 8.0f + 1000 * CELL, CELL);
-        float a = 2 * PI * 2 * x / CELL - t * 0.5f + (i & 1) * PI;
+        float x = fmodf(i * CELL / 8 - ph(8.0, CELL) + CELL, CELL);
+        float a = 2 * PI * 2 * x / CELL - ph(0.5, 2 * PI) + (i & 1) * PI;
         SphereObj &s = G.movers[n++];
         v3 np(x, 14 + 6 * cosf(a), 52 + 6 * sinf(a));
         s.c = np; s.r = 1.7f; s.col = {0.9f, 0.92f, 1.0f}; s.mat = MAT_CHROME; s.vel = v3();
     }
     // ring C: glossy beads orbiting in the XY plane
     for (int i = 0; i < 5; i++) {
-        float a = t * 0.6f + i * 2 * PI / 5;
+        float a = ph(0.6, 2 * PI) + i * 2 * PI / 5;
         SphereObj &s = G.movers[n++];
         s.c = {50 + 9 * cosf(a), 26 + 9 * sinf(a), 18}; s.r = 2.4f; s.col = {0.2f, 0.75f, 0.45f}; s.mat = MAT_GLOSSY;
         s.vel = v3();
     }
     // a drifter that crosses the cube along a diagonal and wraps through the corners
     {
-        float s0 = t * 6.0f;
+        float s0 = ph(6.0, 2 * CELL);  // (1, 0.5, -1) * 2L is a whole number of cubes
         SphereObj &s = G.movers[n++];
         s.c = wrap(v3(4 + s0, 58 + s0 * 0.5f, 30 - s0)); s.r = 3.0f; s.col = {0.8f, 0.2f, 0.9f}; s.mat = MAT_GLOSSY;
         s.vel = v3();
@@ -311,7 +313,7 @@ static float clearance(v3 p) {
 }
 
 // ---------------- players ----------------
-static void spawn(int i) {
+void game_spawn(int i) {
     Player &p = G.pl[i];
     v3 bestPos(32, 50, 32);
     float bestScore = -1e9f;
@@ -333,26 +335,69 @@ static void spawn(int i) {
     p.spawnGlow = 1.0f;
     p.target = -1;
     p.react = 0.6f;
+    p.spawnCount++;
     if (i == G.me) audio_play(SFX_SPAWN, 0.6f, 0);
 }
 
-void game_init(int bots, float skill) {
+static void setup_bot(int i, float skill) {
+    Player &p = G.pl[i];
+    p.active = true;
+    p.bot = true;
+    p.remote = false;
+    snprintf(p.name, sizeof(p.name), "%s", BOT_NAMES[(i + 10) % 11]);
+    p.skill = clampf(skill + G.rng.range(-0.15f, 0.15f), 0.05f, 1.0f);
+}
+
+void game_init(int bots, float skill, bool withLocalPlayer) {
     memset(&G, 0, sizeof(G));
     G.rng = Rng(0x5eed1234u);
     G.trailsOn = true;
+    G.defaultBots = bots;
     build_map();
     update_movers(0);
-    if (bots > MAXP - 1) bots = MAXP - 1;
-    G.nPl = bots + 1;
-    G.me = 0;
+    int humans = withLocalPlayer ? 1 : 0;
+    if (bots > MAXP - humans) bots = MAXP - humans;
+    G.nPl = bots + humans;
+    G.me = withLocalPlayer ? 0 : -1;
     for (int i = 0; i < G.nPl; i++) {
         Player &p = G.pl[i];
-        p.active = true;
-        p.bot = i != 0;
-        snprintf(p.name, sizeof(p.name), "%s", i == 0 ? "You" : BOT_NAMES[(i - 1) % 11]);
         p.col = PCOLS[i % 12];
-        p.skill = clampf(skill + G.rng.range(-0.15f, 0.15f), 0.05f, 1.0f);
-        spawn(i);
+        if (i == G.me) {
+            p.active = true;
+            snprintf(p.name, sizeof(p.name), "You");
+        } else setup_bot(i, skill);
+        game_spawn(i);
+    }
+}
+
+int game_take_slot(const char *name) {
+    int slot = -1;
+    for (int i = 0; i < MAXP && slot < 0; i++)
+        if (!G.pl[i].active) slot = i;
+    for (int i = G.nPl - 1; i >= 0 && slot < 0; i--)
+        if (G.pl[i].active && G.pl[i].bot) slot = i;
+    if (slot < 0) return -1;
+    Player &p = G.pl[slot];
+    memset(&p, 0, sizeof(p));
+    p.active = true;
+    p.remote = true;
+    p.col = PCOLS[slot % 12];
+    snprintf(p.name, sizeof(p.name), "%s", name[0] ? name : "Player");
+    if (slot >= G.nPl) G.nPl = slot + 1;
+    game_spawn(slot);
+    return slot;
+}
+
+void game_release_slot(int i) {
+    Player &p = G.pl[i];
+    int humans = 0, bots = 0;
+    for (int j = 0; j < G.nPl; j++)
+        if (j != i && G.pl[j].active) (G.pl[j].bot ? bots : humans)++;
+    memset(&p, 0, sizeof(p));
+    p.col = PCOLS[i % 12];
+    if (bots < G.defaultBots) {
+        setup_bot(i, 0.5f);
+        game_spawn(i);
     }
 }
 
@@ -375,6 +420,7 @@ static void add_flash(v3 p, float r, v3 col, float life) {
 }
 
 static void sound_at(Sfx s, v3 where, float vol) {
+    if (G.me < 0) return;
     const Player &me = G.pl[G.me];
     v3 d = nearest_delta(me.pos, where);
     float dist = len(d);
@@ -382,46 +428,90 @@ static void sound_at(Sfx s, v3 where, float vol) {
     audio_play(s, vol / (1.0f + dist * 0.04f), pan);
 }
 
+// Cosmetic side of a rail: trail, impact flash, kill feed and sounds. Runs everywhere except the server.
+void game_shot_visual(const ShotEvent &e, bool trail) {
+    if (G.isServer) return;
+    const Player &p = G.pl[e.shooter];
+    if (trail) {
+        int slot = 0;
+        float oldest = -1;
+        for (int k = 0; k < MAXT; k++) {
+            if (G.trails[k].age >= TRAIL_LIFE || G.trails[k].length <= 0) { slot = k; break; }
+            if (G.trails[k].age > oldest) { oldest = G.trails[k].age; slot = k; }
+        }
+        Trail &t = G.trails[slot];
+        t.origin = e.origin;
+        t.dir = e.dir;
+        t.length = e.length;
+        t.age = 0;
+        t.col = p.col;
+        t.shooter = e.shooter;
+        sound_at(SFX_RAIL, e.origin, e.shooter == G.me ? 0.9f : 0.8f);
+    }
+    v3 end = wrap(e.origin + e.dir * e.length);
+    if (e.victim < 0) {
+        if (e.length < MAX_DIST - 5) add_flash(end, 0.9f, p.col, 0.35f);
+        return;
+    }
+    const Player &v = G.pl[e.victim];
+    add_flash(end, 3.0f, v.col, 0.9f);
+    char buf[64];
+    if (e.crossings > 0) snprintf(buf, sizeof(buf), "%s railed %s  (x%d wrap)", p.name, v.name, e.crossings);
+    else snprintf(buf, sizeof(buf), "%s railed %s", p.name, v.name);
+    add_kill_msg(buf);
+    if (e.shooter == G.me) { G.hitMarker = 1.0f; audio_play(SFX_KILL, 0.8f, 0); }
+    if (e.victim == G.me) audio_play(SFX_DIE, 0.9f, 0);
+    else sound_at(SFX_HIT_GEOM, end, 0.7f);
+}
+
+// Authoritative rail (single player and server). On the server, other players are rewound to the
+// tick the shooter was looking at, so what a client hit on screen is what counts.
 static void fire(int i) {
     Player &p = G.pl[i];
     p.reload = RAIL_COOLDOWN;
     v3 d = qfwd(p.rot);
-    RayHit h = game_raycast(p.pos, d, MAX_DIST, i, true);
-    // trail
-    int slot = 0;
-    float oldest = -1;
-    for (int k = 0; k < MAXT; k++) {
-        if (G.trails[k].age >= TRAIL_LIFE || G.trails[k].length <= 0) { slot = k; oldest = 1e9f; break; }
-        if (G.trails[k].age > oldest) { oldest = G.trails[k].age; slot = k; }
+    v3 saved[MAXP];
+    bool savedAlive[MAXP];
+    bool rewind = G.isServer && p.remote && G.tick > 0;
+    if (rewind) {
+        uint32_t vt = p.viewTick;
+        if (vt > G.tick) vt = G.tick;
+        if (G.tick - vt > 30) vt = G.tick - 30;
+        if (G.tick - vt >= HIST) vt = G.tick - (HIST - 1);
+        for (int j = 0; j < G.nPl; j++) {
+            saved[j] = G.pl[j].pos;
+            savedAlive[j] = G.pl[j].alive;
+            if (j == i) continue;
+            G.pl[j].pos = G.histPos[vt % HIST][j];
+            // a player who died since that tick cannot be hit again; one who spawned since cannot either
+            G.pl[j].alive = G.pl[j].alive && G.histAlive[vt % HIST][j];
+        }
     }
-    Trail &t = G.trails[slot];
-    t.origin = p.pos + d * (PLAYER_R + 0.2f);
-    t.dir = d;
-    t.length = maxf(h.dist - PLAYER_R - 0.2f, 0.0f);
-    t.age = 0;
-    t.col = p.col;
-    t.shooter = i;
-    sound_at(SFX_RAIL, p.pos, i == G.me ? 0.9f : 0.8f);
-    if (h.hit && h.player < 0) add_flash(h.pos, 0.9f, p.col, 0.35f);
+    RayHit h = game_raycast(p.pos, d, MAX_DIST, i, true);
+    if (rewind)
+        for (int j = 0; j < G.nPl; j++) { G.pl[j].pos = saved[j]; G.pl[j].alive = savedAlive[j]; }
+
+    ShotEvent e;
+    e.id = ++G.nextEvent;
+    e.shooter = (int8_t)i;
+    e.victim = (int8_t)(h.hit ? h.player : -1);
+    e.crossings = (uint8_t)(h.crossings > 255 ? 255 : h.crossings);
+    e.origin = wrap(p.pos + d * (PLAYER_R + 0.2f));
+    e.dir = d;
+    e.length = maxf(h.dist - PLAYER_R - 0.2f, 0.0f);
+    G.events[e.id % MAXEV] = e;
     if (h.hit && h.player >= 0) {
         Player &v = G.pl[h.player];
         v.alive = false;
         v.respawn = RESPAWN_T;
         v.deaths++;
         p.frags++;
-        add_flash(v.pos, 3.0f, v.col, 0.9f);
-        char buf[64];
-        if (h.crossings > 0) snprintf(buf, sizeof(buf), "%s railed %s  (x%d wrap)", p.name, v.name, h.crossings);
-        else snprintf(buf, sizeof(buf), "%s railed %s", p.name, v.name);
-        add_kill_msg(buf);
-        if (i == G.me) { G.hitMarker = 1.0f; audio_play(SFX_KILL, 0.8f, 0); }
-        if (h.player == G.me) audio_play(SFX_DIE, 0.9f, 0);
-        else sound_at(SFX_HIT_GEOM, v.pos, 0.7f);
         if (p.frags >= FRAG_LIMIT && G.matchOver <= 0) {
             G.matchOver = 6.0f;
             snprintf(G.winner, sizeof(G.winner), "%s", p.name);
         }
     }
+    game_shot_visual(e, true);
 }
 
 static void move_player(Player &p, v3 wish, float dt, bool boost) {
@@ -514,7 +604,69 @@ static void bot_think(int i, float dt) {
     }
 }
 
-void game_update(float dt, const Input &in, float sens, bool controlMe) {
+void game_record_history() {
+    for (int j = 0; j < MAXP; j++) {
+        G.histPos[G.tick % HIST][j] = G.pl[j].pos;
+        G.histAlive[G.tick % HIST][j] = G.pl[j].active && G.pl[j].alive;
+    }
+}
+
+// Applies one command of a human player: movement, boost and fire.
+void player_cmd(int i, const PlayerCmd &c) {
+    Player &p = G.pl[i];
+    p.rot = qnorm(c.rot);
+    if (!p.alive) {
+        if (!G.isClient && p.respawn <= 0 && (c.buttons & (BTN_FIRE | BTN_UP))) game_spawn(i);
+        return;
+    }
+    float dt = clampf(c.dt, 0.0f, 0.05f);
+    uint8_t b = c.buttons;
+    v3 wish = qright(p.rot) * ((b & BTN_RIGHT ? 1.0f : 0) - (b & BTN_LEFT ? 1.0f : 0)) +
+              qup(p.rot) * ((b & BTN_UP ? 1.0f : 0) - (b & BTN_DOWN ? 1.0f : 0)) +
+              qfwd(p.rot) * ((b & BTN_FWD ? 1.0f : 0) - (b & BTN_BACK ? 1.0f : 0));
+    move_player(p, wish, dt, (b & BTN_BOOST) != 0);
+    if ((b & BTN_FIRE) && p.reload <= 0 && G.matchOver <= 0) {
+        if (G.isClient) {
+            // predicted: draw our own trail at once; the server decides what it hit
+            p.reload = RAIL_COOLDOWN;
+            v3 d = qfwd(p.rot);
+            RayHit h = game_raycast(p.pos, d, MAX_DIST, i, false);
+            ShotEvent e = {};
+            e.shooter = (int8_t)i;
+            e.victim = -1;
+            e.origin = wrap(p.pos + d * (PLAYER_R + 0.2f));
+            e.dir = d;
+            e.length = maxf(h.dist - PLAYER_R - 0.2f, 0.0f);
+            game_shot_visual(e, true);
+        } else fire(i);
+    }
+}
+
+PlayerCmd make_cmd(const Input &in, quat &rot, float dt, float sens, uint32_t seq) {
+    quat q = rot;
+    q = q * qaxis(v3(0, 1, 0), -in.mdx * sens);
+    q = q * qaxis(v3(1, 0, 0), -in.mdy * sens);
+    float roll = (in.down[K_E] ? 1.0f : 0) - (in.down[K_Q] ? 1.0f : 0);
+    q = q * qaxis(v3(0, 0, 1), -roll * ROLL_RATE * dt);
+    rot = qnorm(q);
+    PlayerCmd c;
+    c.seq = seq;
+    c.dt = dt;
+    c.rot = rot;
+    uint8_t b = 0;
+    if (in.down[K_W]) b |= BTN_FWD;
+    if (in.down[K_S]) b |= BTN_BACK;
+    if (in.down[K_A]) b |= BTN_LEFT;
+    if (in.down[K_D]) b |= BTN_RIGHT;
+    if (in.down[K_SPACE]) b |= BTN_UP;
+    if (in.down[K_CTRL] || in.down[K_C]) b |= BTN_DOWN;
+    if (in.down[K_MOUSE1]) b |= BTN_FIRE;
+    if (in.pressed[K_SHIFT]) b |= BTN_BOOST;
+    c.buttons = b;
+    return c;
+}
+
+void game_update(float dt) {
     G.time += dt;
     update_movers(G.time);
     for (int i = 0; i < MAXF; i++)
@@ -525,11 +677,24 @@ void game_update(float dt, const Input &in, float sens, bool controlMe) {
     for (int i = 0; i < MAXT; i++) G.trails[i].age += dt;
     for (int i = 0; i < 6; i++) G.kills[i].age += dt;
     G.hitMarker = maxf(0, G.hitMarker - dt * 2.5f);
+    if (G.isClient) {
+        // the server owns everybody's state; only our own timers tick locally
+        if (G.me >= 0) {
+            Player &p = G.pl[G.me];
+            p.reload = maxf(0, p.reload - dt);
+            p.boostCd = maxf(0, p.boostCd - dt);
+            p.spawnGlow = maxf(0, p.spawnGlow - dt * 1.5f);
+        }
+        return;
+    }
 
     if (G.matchOver > 0) {
         G.matchOver -= dt;
         if (G.matchOver <= 0) {
-            for (int i = 0; i < G.nPl; i++) { G.pl[i].frags = G.pl[i].deaths = 0; spawn(i); }
+            for (int i = 0; i < G.nPl; i++) {
+                G.pl[i].frags = G.pl[i].deaths = 0;
+                if (G.pl[i].active) game_spawn(i);
+            }
             add_kill_msg("New match!");
         }
     }
@@ -542,29 +707,17 @@ void game_update(float dt, const Input &in, float sens, bool controlMe) {
         p.spawnGlow = maxf(0, p.spawnGlow - dt * 1.5f);
         if (!p.alive) {
             p.respawn -= dt;
-            if (p.respawn <= 0 && (p.bot || in.down[K_MOUSE1] || in.down[K_SPACE] || p.respawn < -3 || !controlMe)) spawn(i);
+            // humans respawn on click; nobody waits more than 3 extra seconds
+            if (p.respawn <= 0 && (p.bot || p.respawn < -3)) game_spawn(i);
             continue;
         }
-        if (p.bot) { bot_think(i, dt); continue; }
-        if (!controlMe) continue;
-        // 6DoF mouse look in the body frame
-        quat q = p.rot;
-        q = q * qaxis(v3(0, 1, 0), -in.mdx * sens);
-        q = q * qaxis(v3(1, 0, 0), -in.mdy * sens);
-        float roll = (in.down[K_E] ? 1.0f : 0) - (in.down[K_Q] ? 1.0f : 0);
-        q = q * qaxis(v3(0, 0, 1), -roll * ROLL_RATE * dt);
-        p.rot = qnorm(q);
-        v3 wish = qright(p.rot) * ((in.down[K_D] ? 1.0f : 0) - (in.down[K_A] ? 1.0f : 0)) +
-                  qup(p.rot) * ((in.down[K_SPACE] ? 1.0f : 0) - (in.down[K_CTRL] || in.down[K_C] ? 1.0f : 0)) +
-                  qfwd(p.rot) * ((in.down[K_W] ? 1.0f : 0) - (in.down[K_S] ? 1.0f : 0));
-        move_player(p, wish, dt, in.pressed[K_SHIFT]);
-        if (in.down[K_MOUSE1] && p.reload <= 0 && G.matchOver <= 0) fire(i);
+        if (p.bot) bot_think(i, dt);
     }
     // player-player separation
     for (int i = 0; i < G.nPl; i++)
         for (int j = i + 1; j < G.nPl; j++) {
             Player &a = G.pl[i], &b = G.pl[j];
-            if (!a.alive || !b.alive) continue;
+            if (!a.active || !b.active || !a.alive || !b.alive) continue;
             v3 d = nearest_delta(a.pos, b.pos);
             float l = len(d);
             if (l < 2 * PLAYER_R && l > 1e-4f) {

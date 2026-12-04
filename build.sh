@@ -11,6 +11,7 @@ GLSLC=${GLSLC:-glslc}
 INC="-Ibuild/gen"
 [ -n "$VULKAN_SDK" ] && INC="$INC -I$VULKAN_SDK/include"
 ${CXX:-g++} -std=c++17 -O2 -Wall -Wno-missing-field-initializers -Wno-class-memaccess $INC \
-    src/main.cpp src/game.cpp src/audio.cpp src/vkr.cpp src/platform_x11.cpp \
+    src/main.cpp src/game.cpp src/audio.cpp src/vkr.cpp src/client.cpp src/net.cpp src/platform_x11.cpp \
     -o build/potark -ldl -lpthread
+sh ./build_server.sh
 echo "Built build/potark"

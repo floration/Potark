@@ -3,6 +3,7 @@
 #include "vkr.h"
 #include "game.h"
 #include "font.h"
+#include "client.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,7 +92,7 @@ static void build_scene(const View &view, int rw, int rh, int ow, int oh, int qu
     set4(S.cam_pos, view.pos, CELL);
     set4(S.cam_right, qright(view.rot), tx);
     set4(S.cam_up, qup(view.rot), ty);
-    set4(S.cam_fwd, qfwd(view.rot), G.time);
+    set4(S.cam_fwd, qfwd(view.rot), (float)fmod(G.time, 3600.0));
     set4(S.sun, sun, MAX_DIST);
     S.res[0] = (float)rw; S.res[1] = (float)rh; S.res[2] = (float)ow; S.res[3] = (float)oh;
     S.misc[0] = LATTICE_R;
@@ -166,6 +167,8 @@ static void usage() {
            "  -vsync         wait for vblank\n"
            "  -validate      Vulkan validation layer\n"
            "  -w W -h H      window size\n"
+           "  -connect HOST[:PORT]  join a server (default port 27600)\n"
+           "  -name NAME     your name online\n"
            "  -smoke SEC     run SEC seconds with bots only, print fps, exit\n"
            "  -shot F.bmp    render offscreen and save a screenshot (with -frames N -pos x y z -look x y z)\n");
 }
@@ -175,6 +178,9 @@ int main(int argc, char **argv) {
     float skill = 0.5f, fovDeg = 120, sens = 0.0011f, scale = 1.0f, smoke = 0;
     bool vsync = false, validate = false;
     const char *shot = NULL;
+    const char *connectTo = NULL;
+    const char *playerName = "Player";
+    bool netbot = false;  // test: a scripted client that flies and fires
     bool havePos = false, haveLook = false;
     v3 shotPos, shotLook;
     for (int i = 1; i < argc; i++) {
@@ -192,6 +198,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-smoke") && more) smoke = (float)atof(argv[++i]);
         else if (!strcmp(a, "-shot") && more) shot = argv[++i];
         else if (!strcmp(a, "-frames") && more) frames = atoi(argv[++i]);
+        else if (!strcmp(a, "-connect") && more) connectTo = argv[++i];
+        else if (!strcmp(a, "-name") && more) playerName = argv[++i];
+        else if (!strcmp(a, "-netbot")) netbot = true;
         else if (!strcmp(a, "-pos") && i + 3 < argc) {
             shotPos = v3((float)atof(argv[i + 1]), (float)atof(argv[i + 2]), (float)atof(argv[i + 3]));
             havePos = true; i += 3;
@@ -206,9 +215,12 @@ int main(int argc, char **argv) {
     if (!offscreen) audio_init();
     printf("Potark on %s\n", vkr_device_name());
     pack_font();
-    game_init(bots, skill);
-    bool spectate = offscreen;
-    if (spectate) G.pl[G.me].active = false;
+    if (connectTo) {
+        game_init(0, skill, false);
+        G.isClient = true;
+        if (!client_start(connectTo, playerName)) { fprintf(stderr, "cannot connect to %s\n", connectTo); return 1; }
+    } else game_init(bots, skill, !offscreen);
+    uint32_t localSeq = 0;
 
     int quality = 2;
     const float qscale[4] = {0.5f, 0.75f, 1.0f, 1.5f};
@@ -231,7 +243,7 @@ int main(int argc, char **argv) {
         float dt = (float)(now - last);
         last = now;
         if (shot) dt = 1.0f / 60.0f;
-        dt = clampf(dt, 0.0001f, 0.05f);
+        dt = clampf(dt, 0.0f, 0.05f);
 
         if (in.pressed[K_ESC]) plat_capture(false);
         if (in.pressed[K_F11]) plat_toggle_fullscreen();
@@ -246,19 +258,37 @@ int main(int argc, char **argv) {
             snprintf(toastText, sizeof(toastText), "Rail trails %s", G.trailsOn ? "on" : "off");
             toast = 2.0f;
         }
+        bool spectate = G.me < 0;
         bool controlMe = g_plat.captured && !spectate;
-        game_update(dt, in, sens, controlMe);
+        game_update(dt);
+        if (connectTo) {
+            PlayerCmd c;
+            bool have = (controlMe || netbot) && client_state() == CL_PLAYING && G.me >= 0;
+            if (have && netbot) {
+                Input fake = {};
+                fake.mdx = 300.0f * dt;
+                fake.mdy = 90.0f * sinf((float)G.time) * dt;
+                fake.down[K_W] = fake.down[K_MOUSE1] = true;
+                c = make_cmd(fake, G.pl[G.me].rot, dt, 0.0011f, client_next_seq());
+            } else if (have) c = make_cmd(in, G.pl[G.me].rot, dt, sens, client_next_seq());
+            client_frame(have ? &c : NULL);
+            spectate = G.me < 0;
+        } else if (controlMe) {
+            PlayerCmd c = make_cmd(in, G.pl[G.me].rot, dt, sens, ++localSeq);
+            player_cmd(G.me, c);
+        }
         helpT -= dt;
         toast -= dt;
         if (helpT < 0) showHelp = false;
 
-        const Player &me = G.pl[G.me];
+        static Player nobody;
+        const Player &me = G.me >= 0 ? G.pl[G.me] : nobody;
         float zt = (in.down[K_MOUSE2] && controlMe) ? 1.0f : 0.0f;
         zoom += (zt - zoom) * (1.0f - expf(-dt * 14.0f));
         View view;
         if (spectate) view = specView;
         else {
-            view.pos = me.pos;
+            view.pos = connectTo && me.alive ? wrap(me.pos + me.vel * client_pending_dt()) : me.pos;
             view.rot = me.rot;
             float base = fovDeg * PI / 180, zoomed = 50.0f * PI / 180;
             view.fovX = lerpf(base, zoomed, zoom);
@@ -314,6 +344,12 @@ int main(int argc, char **argv) {
             hud_center(s_rows / 2 - 6, buf, true);
         }
         if (toast > 0) hud_center(s_rows - 4, toastText, true);
+        if (connectTo) {
+            ClientState cs = client_state();
+            if (cs == CL_CONNECTING) hud_center(s_rows / 2 - 2, "CONNECTING...", true);
+            if (cs == CL_FULL) hud_center(s_rows / 2 - 2, "SERVER IS FULL", true);
+            if (cs == CL_LOST) hud_center(s_rows / 2 - 2, "CONNECTION LOST", true);
+        }
         if ((in.down[K_TAB] || G.matchOver > 0) && !spectate) {
             int order[MAXP], n = 0;
             for (int i = 0; i < G.nPl; i++) if (G.pl[i].active) order[n++] = i;
@@ -351,11 +387,12 @@ int main(int argc, char **argv) {
         }
         if (smoke > 0 && now - startT >= smoke) {
             printf("smoke: %d frames in %.1fs = %.1f fps avg; frags:", totalFrames, now - startT, totalFrames / (now - startT));
-            for (int i = 0; i < G.nPl; i++) if (G.pl[i].active) printf(" %s=%d", G.pl[i].name, G.pl[i].frags);
+            for (int i = 0; i < G.nPl; i++) if (G.pl[i].active) printf(" %s=%d/%d", G.pl[i].name, G.pl[i].frags, G.pl[i].deaths);
             printf("\n");
             break;
         }
     }
+    if (connectTo) client_stop();
     audio_shutdown();
     vkr_shutdown();
     plat_shutdown();

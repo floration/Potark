@@ -1,0 +1,97 @@
+# Potark
+
+An instagib arena shooter with full six-degrees-of-freedom flight inside **one cube that wraps**.
+Fly out of the top face and you come back in through the bottom. The renderer shows the cube tiled
+about ten cubes in every direction, so you see endless copies of the arena, the players, and the
+spiral-riding spheres. Only the real cube has hitboxes: everything you see in the copies is that same
+cube seen through its own walls.
+
+Style: classic Bryce 3D renders, with chrome and glossy spheres, checkerboard decks, veined marble,
+floating terrain rocks with grass and snow, and a gradient sky with soft cumulus and haze. It is all
+drawn by one full-screen Vulkan ray tracer.
+
+No libraries except Vulkan and what the OS ships: Win32/winmm/Winsock on Windows; Xlib, ALSA and BSD
+sockets on Linux (Xlib, Vulkan and ALSA are loaded with `dlopen`, so no -dev packages are needed).
+The math, font, audio synth and networking are all in this repo.
+
+## Rails and wrapping
+
+A rail is hitscan. When it reaches a face of the cube, it is re-cast from the matching point on the
+opposite face with the same direction, all in the same frame. It stops when it hits a player or solid
+map geometry, or when it has travelled the visible tiling range (10 cubes). Nothing beyond that range
+is drawn, so nothing there can have been aimed at, and the shot can never loop forever. So aiming at
+a copy of a player works: the rail wraps until it reaches them. The kill feed says how many walls the
+rail went through.
+
+Rail trails are drawn **once**, along the shot's true path from the shooter's nearest copy, and fade
+fast. That way they don't repeat in every tile. F3 turns them off.
+
+## Controls
+
+| | |
+|---|---|
+| Mouse | look (pitch and yaw in your own frame) |
+| W A S D | thrust forward, left, back, right |
+| Space / Ctrl (or C) | thrust up / down |
+| Q / E | roll |
+| Shift | boost (1.6 s cooldown) |
+| Left mouse | fire the rail (1.1 s reload, shown by the ring around the crosshair) |
+| Right mouse | zoom |
+| Tab | scores |
+| F1 | FPS counter, F2 quality (50 / 75 / 100 / 150% supersampled), F3 rail trails, F11 or Alt+Enter fullscreen |
+| Esc | release the mouse (click to grab it again) |
+
+The first player to 15 frags wins the match, and a new one starts.
+
+## Build
+
+Windows (MinGW-w64 g++ and the Vulkan SDK's `glslc`):
+
+```
+build.bat
+build\Potark.exe
+```
+
+Linux (g++, `glslc` and the Vulkan headers):
+
+```
+./build.sh
+./build/potark
+```
+
+Useful options: `-bots N`, `-skill 0..1`, `-fov 120`, `-sens 0.0011`, `-scale 0.5..2`, `-vsync`,
+`-w W -h H`. Testing helpers: `-smoke SEC` runs with bots and prints the frame rate, and
+`-shot out.bmp -frames N -pos x y z -look x y z` renders off-screen and saves a screenshot.
+
+## Multiplayer
+
+The dedicated server is headless and needs only a C++17 compiler:
+
+```
+./build_server.sh                      # Linux: build/potark_server
+build/potark_server -port 27600 -bots 5
+```
+
+On Windows, `build.bat` also builds `build\PotarkServer.exe`. Join with:
+
+```
+Potark.exe -connect host[:port] -name YourName
+```
+
+The server simulates at 60 Hz and sends snapshots at 30 Hz over UDP (default port 27600). Clients
+predict their own flight and reconcile against the server. Other players are interpolated about 80 ms
+behind. Rails are lag-compensated: the server rewinds everyone else to the moment the shooter was
+looking at. Bots fill empty slots and step aside when people join. `tools/potark-server.service`
+is a systemd unit for a Linux box.
+
+## Code map
+
+| file | what |
+|---|---|
+| `src/platform_win32.cpp`, `src/platform_x11.cpp` | window, raw mouse, keys, timing, audio output |
+| `src/vkr.cpp` | Vulkan setup, one full-screen pass, blit to the swapchain, BMP screenshots |
+| `shaders/scene.frag` | the ray tracer: wrapped grid walk, materials, sky, trails, HUD text |
+| `src/game.cpp` | map, moving spheres, wrapped ray casts, collision, rails, bots |
+| `src/main.cpp` | main loop, camera, HUD layout, scene upload and occupancy grid |
+| `src/server.cpp`, `src/client.cpp`, `src/net.cpp`, `src/proto.h` | networking |
+| `src/audio.cpp` | procedural sound effects and ambient pad |
