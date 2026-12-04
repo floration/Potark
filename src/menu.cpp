@@ -6,7 +6,7 @@
 #include <string.h>
 #include <math.h>
 
-Settings g_set = {120.0f, 0.0011f, 2, 5, 0.5f, true, 0.8f, false, "Player", "127.0.0.1"};
+Settings g_set = {120.0f, 0.0011f, 2, 5, 0.5f, true, 0.8f, false, "Player", "play.quark.casa"};
 static const char *CFG = "potark.cfg";
 
 void settings_load() {
