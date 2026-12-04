@@ -1,0 +1,13 @@
+@echo off
+rem Build Potark on Windows: glslc (Vulkan SDK) + MinGW-w64 g++. No other dependencies.
+setlocal
+cd /d "%~dp0"
+if not exist build\gen mkdir build\gen
+set GLSLC=glslc
+if defined VULKAN_SDK set GLSLC="%VULKAN_SDK%\Bin\glslc.exe"
+%GLSLC% -O shaders\fullscreen.vert -mfmt=c -o build\gen\fullscreen.vert.inc || exit /b 1
+%GLSLC% -O shaders\scene.frag -mfmt=c -o build\gen\scene.frag.inc || exit /b 1
+set INC=-Ibuild\gen
+if defined VULKAN_SDK set INC=%INC% -I"%VULKAN_SDK%\Include"
+g++ -std=c++17 -O2 -Wall -Wno-missing-field-initializers -Wno-class-memaccess %INC% src\main.cpp src\game.cpp src\audio.cpp src\vkr.cpp src\platform_win32.cpp -o build\Potark.exe -static -luser32 -lgdi32 -lwinmm || exit /b 1
+echo Built build\Potark.exe
