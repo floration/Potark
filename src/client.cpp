@@ -234,6 +234,10 @@ static void receive() {
             s_state = CL_FULL;
         } else if (type == MSG_SNAP && s_state == CL_PLAYING) {
             read_snapshot(r);
+        } else if (type == MSG_TEXT) {
+            char t[65] = {};
+            r.bytes(t, 64);
+            if (!r.bad) game_message(t);
         } else if (type == MSG_INFO) {
             read_info(r);
         }
@@ -326,3 +330,11 @@ void client_frame(const PlayerCmd *cmd) {
 
 uint32_t client_next_seq() { return ++s_seq; }
 float client_pending_dt() { return s_havePending ? s_pending.dt : 0.0f; }
+
+void client_vote_map(int map) {
+    if (s_sock < 0 || s_state != CL_PLAYING) return;
+    PacketW w;
+    header(w, MSG_VOTE);
+    w.put((uint8_t)map);
+    net_send(s_sock, s_server, w.buf, w.n);
+}

@@ -12,6 +12,7 @@ void audio_play(Sfx, float, float) {}  // the server is silent
 
 struct Client {
     bool used;
+    int vote;   // map this player voted for, or -1
     NetAddr addr;
     int slot;
     double lastHeard;
@@ -97,6 +98,37 @@ static int find_client(const NetAddr &a) {
     return -1;
 }
 
+static void broadcast_text(const char *text) {
+    PacketW w;
+    header(w, MSG_TEXT);
+    char t[64] = {};
+    snprintf(t, sizeof(t), "%s", text);
+    w.bytes(t, 64);
+    for (int i = 0; i < MAXP; i++) if (s_cl[i].used) net_send(s_sock, s_cl[i].addr, w.buf, w.n);
+    printf("[%u] %s\n", G.tick, text);
+}
+
+// Counts map votes; a strict majority of the connected humans switches the map at once.
+static void tally_votes(int ci) {
+    int humans = 0, count = 0;
+    int want = ci >= 0 ? s_cl[ci].vote : -1;
+    for (int i = 0; i < MAXP; i++)
+        if (s_cl[i].used) { humans++; if (want >= 0 && s_cl[i].vote == want) count++; }
+    if (want < 0 || humans == 0) return;
+    int need = humans / 2 + 1;
+    char b[96];
+    snprintf(b, sizeof(b), "%s votes for %s (%d/%d)", G.pl[s_cl[ci].slot].name, map_name(want), count, need);
+    broadcast_text(b);
+    if (count >= need) {
+        game_set_map(want);
+        for (int i = 0; i < G.nPl; i++) G.pl[i].frags = G.pl[i].deaths = 0;
+        G.matchOver = 0;
+        for (int i = 0; i < MAXP; i++) s_cl[i].vote = -1;
+        snprintf(b, sizeof(b), "Vote passed: now playing %s", map_name(G.map));
+        broadcast_text(b);
+    }
+}
+
 static void drop_client(int ci, const char *why) {
     Client &c = s_cl[ci];
     printf("[%u] %s (%s) left: %s\n", G.tick, G.pl[c.slot].name, net_addr_str(c.addr), why);
@@ -123,7 +155,7 @@ static void handle(const NetAddr &from, const uint8_t *data, int len, double now
                 net_send(s_sock, from, w.buf, w.n);
                 return;
             }
-            s_cl[ci] = {true, from, slot, now};
+            s_cl[ci] = {true, -1, from, slot, now};
             printf("[%u] %s joined from %s as slot %d\n", G.tick, G.pl[slot].name, net_addr_str(from), slot);
             for (int i = 0; i < MAXP; i++) if (s_cl[i].used && i != ci) send_info(s_cl[i].addr);
         }
@@ -141,6 +173,13 @@ static void handle(const NetAddr &from, const uint8_t *data, int len, double now
     Client &c = s_cl[ci];
     c.lastHeard = now;
     if (type == MSG_BYE) { drop_client(ci, "disconnected"); return; }
+    if (type == MSG_VOTE) {
+        uint8_t m = r.get<uint8_t>();
+        if (r.bad || m >= map_count()) return;
+        c.vote = m;
+        tally_votes(ci);
+        return;
+    }
     if (type == MSG_CMDS) {
         Player &p = G.pl[c.slot];
         uint32_t viewTick = r.get<uint32_t>();

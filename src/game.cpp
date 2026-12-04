@@ -367,7 +367,9 @@ void game_release_slot(int i) {
     }
 }
 
-static void add_kill_msg(const char *t) {
+void game_message(const char *t);
+static void add_kill_msg(const char *t) { game_message(t); }
+void game_message(const char *t) {
     for (int i = 5; i > 0; i--) G.kills[i] = G.kills[i - 1];
     snprintf(G.kills[0].text, sizeof(G.kills[0].text), "%s", t);
     G.kills[0].age = 0;

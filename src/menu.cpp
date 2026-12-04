@@ -53,6 +53,8 @@ static int s_sel;
 static int s_focus = -1;   // focused text field on the online screen
 static char s_status[64];
 static float s_blink;
+static int s_pickMap;
+int menu_picked_map() { return s_pickMap; }
 
 void menu_show(MenuScreen s) {
     if (s == SCR_SETTINGS && s_scr != SCR_SETTINGS && s_scr != SCR_ONLINE) s_settingsBack = s_scr == SCR_NONE ? SCR_MAIN : s_scr;
@@ -60,6 +62,7 @@ void menu_show(MenuScreen s) {
     s_scr = s;
     s_sel = 0;
     s_focus = s == SCR_ONLINE ? 0 : -1;
+    if (s == SCR_PAUSE) s_pickMap = G.map;
 }
 MenuScreen menu_screen() { return s_scr; }
 void menu_set_status(const char *msg) { snprintf(s_status, sizeof(s_status), "%s", msg); }
@@ -158,14 +161,28 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         hud_center(rows - 2, "ARROWS OR MOUSE TO PICK, ENTER OR CLICK TO CHOOSE");
     } else if (s_scr == SCR_PAUSE) {
         big_text(top, "PAUSED");
-        const char *labels[] = {"RESUME", "SETTINGS", "MAIN MENU", "QUIT"};
-        for (int i = 0; i < 4; i++) { snprintf(it[i].label, sizeof(it[0].label), "%s", labels[i]); it[i].row = top + 11 + i * 2; }
-        int h = list(it, 4, in, mcol, mrow);
+        snprintf(it[0].label, sizeof(it[0].label), "RESUME");
+        snprintf(it[1].label, sizeof(it[0].label), "MAP  < %s >", map_name(s_pickMap));
+        snprintf(it[2].label, sizeof(it[0].label), online ? "VOTE FOR %s" : "SWITCH TO %s", map_name(s_pickMap));
+        snprintf(it[3].label, sizeof(it[0].label), "SETTINGS");
+        snprintf(it[4].label, sizeof(it[0].label), "MAIN MENU");
+        snprintf(it[5].label, sizeof(it[0].label), "QUIT");
+        for (int i = 0; i < 6; i++) it[i].row = top + 10 + i * 2;
+        bool left = false;
+        int h = list(it, 6, in, mcol, mrow, &left);
+        int dir = 0;
+        if (h == 1) dir = (in.pressed[K_MOUSE1] && left) ? -1 : 1;
+        if (s_sel == 1 && (in.pressed[K_LEFT] || in.pressed[K_A])) dir = -1;
+        if (s_sel == 1 && (in.pressed[K_RIGHT] || in.pressed[K_D])) dir = 1;
+        if (dir) s_pickMap = (s_pickMap + dir + map_count()) % map_count();
         if (h == 0 || in.pressed[K_ESC]) act = MA_RESUME;
-        if (h == 1) menu_show(SCR_SETTINGS);
-        if (h == 2) act = MA_MAIN_MENU;
-        if (h == 3) act = MA_QUIT;
-        if (!online) hud_center(top + 20, "(THE MATCH IS PAUSED)");
+        if (h == 2) act = online ? MA_VOTE_MAP : MA_SET_MAP;
+        if (h == 3) menu_show(SCR_SETTINGS);
+        if (h == 4) act = MA_MAIN_MENU;
+        if (h == 5) act = MA_QUIT;
+        snprintf(b, sizeof(b), "(%s)", map_shape(s_pickMap));
+        hud_center(top + 13, b);
+        hud_center(top + 23, online ? "A MAJORITY OF PLAYERS CHANGES THE MAP AT ONCE" : "(THE MATCH IS PAUSED)");
     } else if (s_scr == SCR_ONLINE) {
         hud_center(top + 1, "SERVER AND NAME", true);
         bool caret = fmodf(s_blink, 1.0f) < 0.5f;

@@ -10,4 +10,5 @@ void client_stop();
 void client_frame(const PlayerCmd *cmd);
 ClientState client_state();
 uint32_t client_next_seq();
-float client_pending_dt();  // time not yet simulated for the local player (camera extrapolation)
+float client_pending_dt();
+void client_vote_map(int map);  // time not yet simulated for the local player (camera extrapolation)

@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
     const char *shot = NULL;
     const char *connectTo = NULL;
     bool netbot = false;  // test: a scripted client that flies and fires
+    int testVote = -1;    // test: vote for this map once joined
     int follow = -1;      // screenshot helper: chase camera on player N
     bool havePos = false, haveLook = false;
     v3 shotPos, shotLook;
@@ -177,6 +178,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-connect") && more) connectTo = argv[++i];
         else if (!strcmp(a, "-name") && more) snprintf(g_set.name, sizeof(g_set.name), "%s", argv[++i]);
         else if (!strcmp(a, "-netbot")) netbot = true;
+        else if (!strcmp(a, "-vote") && more) testVote = atoi(argv[++i]);
         else if (!strcmp(a, "-follow") && more) follow = atoi(argv[++i]);
         else if (!strcmp(a, "-pos") && i + 3 < argc) {
             shotPos = v3((float)atof(argv[i + 1]), (float)atof(argv[i + 2]), (float)atof(argv[i + 3]));
@@ -282,6 +284,23 @@ int main(int argc, char **argv) {
             if (a == MA_MAIN_MENU) start_attract();
             if (a == MA_MAP_CHANGED && mode == MODE_ATTRACT) game_set_map(g_set.map);
             if (a == MA_RESUME) { menu_show(SCR_NONE); plat_capture(true); }
+            if (a == MA_SET_MAP) {
+                // solo: switch now, fresh scores
+                g_set.map = menu_picked_map();
+                settings_save();
+                game_set_map(g_set.map);
+                for (int i = 0; i < G.nPl; i++) G.pl[i].frags = G.pl[i].deaths = 0;
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Map changed to %s", map_name(G.map));
+                game_message(msg);
+                menu_show(SCR_NONE);
+                plat_capture(true);
+            }
+            if (a == MA_VOTE_MAP) {
+                client_vote_map(menu_picked_map());
+                menu_show(SCR_NONE);
+                plat_capture(true);
+            }
         } else if (mode != MODE_ATTRACT && in.pressed[K_ESC]) {
             menu_show(SCR_PAUSE);
             plat_capture(false);
@@ -323,6 +342,7 @@ int main(int argc, char **argv) {
                 c = make_cmd(fake, G.pl[G.me].rot, dt, 0.0011f, client_next_seq());
             } else if (have) c = make_cmd(in, G.pl[G.me].rot, dt, g_set.sens, client_next_seq());
             client_frame(have ? &c : NULL);
+            if (testVote >= 0 && client_state() == CL_PLAYING && now - startT > 2) { client_vote_map(testVote); testVote = -1; }
             spectate = G.me < 0;
         } else if (mode == MODE_LOCAL && controlMe) {
             PlayerCmd c = make_cmd(in, G.pl[G.me].rot, dt, g_set.sens, ++localSeq);

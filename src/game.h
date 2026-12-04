@@ -149,6 +149,7 @@ extern Game G;
 void game_init(int bots, float skill, bool withLocalPlayer, int map = 0);
 void game_build_spatial();   // refresh the sphere list and occupancy grid (after anything moves)
 void game_set_map(int map);  // switch map, keep players (they respawn)
+void game_message(const char *text);  // kill-feed line
 void game_update(float dt);
 void player_cmd(int i, const PlayerCmd &c);           // apply one human command (move, boost, fire)
 PlayerCmd make_cmd(const Input &in, quat &rot, float dt, float sens, uint32_t seq);  // local mouse/keys -> cmd
