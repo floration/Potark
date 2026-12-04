@@ -484,7 +484,8 @@ vec4 hudText(vec2 px) {
         c &= 0x7Fu;
         if (c >= 97u && c <= 122u) c -= 32u;
         int gx = (int(q.x) - col * cw) / sc, gy = (int(q.y) - row * ch) / sc - 1;
-        if (gx < 5 && gy >= 0 && gy < 7 && glyphBit(c, gx, gy)) {
+        bool on = c == 127u ? true : (gx < 5 && gy >= 0 && gy < 7 && glyphBit(c, gx, gy));
+        if (on) {
             if (pass == 0) res = vec4(0, 0, 0, 0.75);
             else res = vec4(alt ? vec3(1.0, 0.82, 0.3) : vec3(0.92, 0.96, 1.0), 1.0);
         }
@@ -556,7 +557,8 @@ void main() {
     vec2 c = opx - S.res.zw * 0.5;
     float sc = float(S.hud.z);
     float r = length(c);
-    // crosshair: dot + reload ring
+    // crosshair: dot + reload ring (hudcol.x < 0 hides it, e.g. in menus)
+    bool showX = S.hudcol.x >= 0.0;
     float xh = 0.0;
     xh += 1.0 - smoothstep(1.2 * sc, 1.8 * sc, r);
     float ring = abs(r - 9.0 * sc);
@@ -564,8 +566,10 @@ void main() {
     float reloadOn = step(a, S.hudcol.x);
     vec3 ringCol = S.hudcol.x >= 1.0 ? vec3(0.4, 1.0, 0.6) : vec3(1.0, 0.7, 0.2);
     float ringA = (1.0 - smoothstep(0.5 * sc, 1.1 * sc, ring)) * (0.25 + 0.75 * reloadOn);
-    col = mix(col, ringCol, ringA * 0.85);
-    col = mix(col, vec3(1.0), xh);
+    if (showX) {
+        col = mix(col, ringCol, ringA * 0.85);
+        col = mix(col, vec3(1.0), xh);
+    }
     // hit marker
     if (S.hudcol.z > 0.0) {
         vec2 ac = abs(c);
@@ -577,6 +581,7 @@ void main() {
     col = mix(col, vec3(0.5, 0.05, 0.05), S.hudcol.y * 0.6);
     col = mix(col, vec3(dot(col, vec3(0.33))) * vec3(0.9, 0.85, 1.0), S.hudcol.w * 0.8);
 
+    col *= 1.0 - 0.5 * S.misc.w;  // menus dim the scene behind them
     vec4 t = hudText(opx);
     col = mix(col, t.rgb, t.a);
     outColor = vec4(col, 1.0);

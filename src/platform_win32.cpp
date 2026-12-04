@@ -33,6 +33,7 @@ static Key map_vk(WPARAM vk) {
     case 'C': return K_C; case 'V': return K_V;
     case '1': return K_1; case '2': return K_2; case '3': return K_3;
     case VK_SPACE: return K_SPACE; case VK_CONTROL: return K_CTRL; case VK_SHIFT: return K_SHIFT;
+    case VK_BACK: return K_BACKSPACE;
     case VK_TAB: return K_TAB; case VK_ESCAPE: return K_ESC; case VK_RETURN: return K_ENTER;
     case VK_F1: return K_F1; case VK_F2: return K_F2; case VK_F3: return K_F3; case VK_F11: return K_F11;
     case VK_UP: return K_UP; case VK_DOWN: return K_DOWN; case VK_LEFT: return K_LEFT; case VK_RIGHT: return K_RIGHT;
@@ -77,11 +78,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_KEYUP: case WM_SYSKEYUP: set_key(map_vk(w), false); return 0;
     case WM_LBUTTONDOWN:
-        if (!g_plat.captured) { plat_capture(true); return 0; }
         set_key(K_MOUSE1, true); return 0;
     case WM_LBUTTONUP: set_key(K_MOUSE1, false); return 0;
     case WM_RBUTTONDOWN: set_key(K_MOUSE2, true); return 0;
     case WM_RBUTTONUP: set_key(K_MOUSE2, false); return 0;
+    case WM_MOUSEMOVE:
+        g_plat.in.mx = (short)LOWORD(l);
+        g_plat.in.my = (short)HIWORD(l);
+        return 0;
+    case WM_CHAR:
+        if (w >= 32 && w < 127 && g_plat.in.ntext < 31) g_plat.in.text[g_plat.in.ntext++] = (char)w;
+        return 0;
     case WM_MOUSEWHEEL: g_plat.in.wheel += (short)HIWORD(w) / 120.0f; return 0;
     case WM_INPUT: {
         RAWINPUT ri;
@@ -144,6 +151,8 @@ void plat_pump() {
     memset(g_plat.in.pressed, 0, sizeof(g_plat.in.pressed));
     g_plat.in.mdx = g_plat.in.mdy = 0;
     g_plat.in.wheel = 0;
+    g_plat.in.ntext = 0;
+    memset(g_plat.in.text, 0, sizeof(g_plat.in.text));
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) g_plat.quit = true;

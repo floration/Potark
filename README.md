@@ -39,9 +39,13 @@ fast. That way they don't repeat in every tile. F3 turns them off.
 | Right mouse | zoom |
 | Tab | scores |
 | F1 | FPS counter, F2 quality (50 / 75 / 100 / 150% supersampled), F3 rail trails, F11 or Alt+Enter fullscreen |
-| Esc | release the mouse (click to grab it again) |
+| Esc | pause menu (resume, settings, main menu, quit) |
 
 The first player to 15 frags wins the match, and a new one starts.
+
+The game opens on a main menu (Play Local, Play Online, Settings, Quit) over a live bot match. Settings
+(FOV, sensitivity, quality, bots, bot skill, rail trails, volume, fullscreen) and the last server and name
+are saved to `potark.cfg` next to where the game is started. `-local` or `-connect` skip the menu.
 
 ## Build
 

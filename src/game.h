@@ -147,3 +147,4 @@ enum Sfx { SFX_RAIL, SFX_KILL, SFX_DIE, SFX_BOOST, SFX_SPAWN, SFX_HIT_GEOM };
 void audio_init();
 void audio_shutdown();
 void audio_play(Sfx s, float vol, float pan);
+void audio_set_volume(float v);

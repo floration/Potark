@@ -4,6 +4,7 @@
 #include "game.h"
 #include "font.h"
 #include "client.h"
+#include "menu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,7 @@ static GpuScene S;
 static int s_cols, s_rows;
 
 static void hud_clear() { memset(S.text, ' ', sizeof(S.text)); }
-static void hud_put(int col, int row, const char *t, bool alt = false) {
+void hud_put(int col, int row, const char *t, bool alt) {
     if (row < 0 || row >= s_rows) return;
     for (int i = 0; t[i]; i++) {
         int c = col + i;
@@ -22,7 +23,9 @@ static void hud_put(int col, int row, const char *t, bool alt = false) {
         S.text[row * s_cols + c] = ch | (alt ? 0x80 : 0);
     }
 }
-static void hud_center(int row, const char *t, bool alt = false) { hud_put((s_cols - (int)strlen(t)) / 2, row, t, alt); }
+void hud_center(int row, const char *t, bool alt) { hud_put((s_cols - (int)strlen(t)) / 2, row, t, alt); }
+int hud_cols() { return s_cols; }
+int hud_rows() { return s_rows; }
 static void hud_right(int row, const char *t, bool alt = false) { hud_put(s_cols - (int)strlen(t) - 1, row, t, alt); }
 
 static void pack_font() {
@@ -164,39 +167,43 @@ static void build_scene(const View &view, int rw, int rh, int ow, int oh, int qu
 }
 
 static void usage() {
-    printf("Potark options:\n"
-           "  -bots N        number of bots (default 5)\n"
-           "  -skill S       bot skill 0..1 (default 0.5)\n"
-           "  -fov DEG       horizontal FOV (default 120)\n"
-           "  -sens S        mouse sensitivity, radians per count (default 0.0011)\n"
-           "  -scale S       render scale 0.25..1 (default 1)\n"
+    printf("Potark options (the in-game Settings menu covers most of these):\n"
+           "  -bots N        number of bots for a local match\n"
+           "  -skill S       bot skill 0..1\n"
+           "  -fov DEG       horizontal FOV\n"
+           "  -sens S        mouse sensitivity, radians per count\n"
+           "  -scale S       render scale 0.25..2 (above 1 supersamples)\n"
            "  -vsync         wait for vblank\n"
            "  -validate      Vulkan validation layer\n"
            "  -w W -h H      window size\n"
-           "  -connect HOST[:PORT]  join a server (default port 27600)\n"
+           "  -local         skip the menu and start a local match\n"
+           "  -connect HOST[:PORT]  skip the menu and join a server (default port 27600)\n"
            "  -name NAME     your name online\n"
            "  -smoke SEC     run SEC seconds with bots only, print fps, exit\n"
-           "  -shot F.bmp    render offscreen and save a screenshot (with -frames N -pos x y z -look x y z)\n");
+           "  -shot F.bmp    render offscreen and save a screenshot (with -frames N -pos x y z -look x y z,\n"
+           "                 -follow N for a chase camera, -menu to include the main menu)\n");
 }
 
+enum Mode { MODE_ATTRACT, MODE_LOCAL, MODE_ONLINE };
+
 int main(int argc, char **argv) {
-    int bots = 5, winW = 1600, winH = 900, frames = 90;
-    float skill = 0.5f, fovDeg = 120, sens = 0.0011f, scale = 1.0f, smoke = 0;
-    bool vsync = false, validate = false;
+    settings_load();
+    int winW = 1600, winH = 900, frames = 90;
+    float scale = 0, smoke = 0;
+    bool vsync = false, validate = false, startLocal = false, shotMenu = false;
     const char *shot = NULL;
     const char *connectTo = NULL;
-    const char *playerName = "Player";
-    bool netbot = false;
-    int follow = -1;      // screenshot helper: chase camera on player N  // test: a scripted client that flies and fires
+    bool netbot = false;  // test: a scripted client that flies and fires
+    int follow = -1;      // screenshot helper: chase camera on player N
     bool havePos = false, haveLook = false;
     v3 shotPos, shotLook;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         bool more = i + 1 < argc;
-        if (!strcmp(a, "-bots") && more) bots = atoi(argv[++i]);
-        else if (!strcmp(a, "-skill") && more) skill = (float)atof(argv[++i]);
-        else if (!strcmp(a, "-fov") && more) fovDeg = (float)atof(argv[++i]);
-        else if (!strcmp(a, "-sens") && more) sens = (float)atof(argv[++i]);
+        if (!strcmp(a, "-bots") && more) g_set.bots = atoi(argv[++i]);
+        else if (!strcmp(a, "-skill") && more) g_set.skill = (float)atof(argv[++i]);
+        else if (!strcmp(a, "-fov") && more) g_set.fov = (float)atof(argv[++i]);
+        else if (!strcmp(a, "-sens") && more) g_set.sens = (float)atof(argv[++i]);
         else if (!strcmp(a, "-scale") && more) scale = clampf((float)atof(argv[++i]), 0.25f, 2.0f);
         else if (!strcmp(a, "-vsync")) vsync = true;
         else if (!strcmp(a, "-validate")) validate = true;
@@ -205,8 +212,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-smoke") && more) smoke = (float)atof(argv[++i]);
         else if (!strcmp(a, "-shot") && more) shot = argv[++i];
         else if (!strcmp(a, "-frames") && more) frames = atoi(argv[++i]);
+        else if (!strcmp(a, "-local")) startLocal = true;
+        else if (!strcmp(a, "-menu")) shotMenu = true;
         else if (!strcmp(a, "-connect") && more) connectTo = argv[++i];
-        else if (!strcmp(a, "-name") && more) playerName = argv[++i];
+        else if (!strcmp(a, "-name") && more) snprintf(g_set.name, sizeof(g_set.name), "%s", argv[++i]);
         else if (!strcmp(a, "-netbot")) netbot = true;
         else if (!strcmp(a, "-follow") && more) follow = atoi(argv[++i]);
         else if (!strcmp(a, "-pos") && i + 3 < argc) {
@@ -220,29 +229,71 @@ int main(int argc, char **argv) {
     bool offscreen = shot != NULL || smoke > 0;
     if (!plat_init("Potark", winW, winH, offscreen)) { fprintf(stderr, "platform init failed\n"); return 1; }
     if (!vkr_init(validate, vsync)) { fprintf(stderr, "vulkan init failed\n"); return 1; }
-    if (!offscreen) audio_init();
+    if (!offscreen) {
+        audio_init();
+        if (g_set.fullscreen) plat_toggle_fullscreen();
+    }
     printf("Potark on %s\n", vkr_device_name());
     pack_font();
-    if (connectTo) {
-        game_init(0, skill, false);
-        G.isClient = true;
-        if (!client_start(connectTo, playerName)) { fprintf(stderr, "cannot connect to %s\n", connectTo); return 1; }
-    } else game_init(bots, skill, !offscreen);
-    uint32_t localSeq = 0;
-
-    int quality = 2;
     const float qscale[4] = {0.5f, 0.75f, 1.0f, 1.5f};
-    if (scale != 1.0f) quality = scale <= 0.5f ? 0 : (scale < 1.0f ? 1 : 3);
-    bool showFps = true, showHelp = true;
-    float helpT = 12.0f, zoom = 0, toast = 0;
+
+    Mode mode = MODE_ATTRACT;
+    bool connected = false;
+    uint32_t localSeq = 0;
+    float helpT = 0, zoom = 0, toast = 0, attractT = 0;
     char toastText[64] = "";
-    double last = plat_time(), fpsT = 0, startT = last;
+    int attractFollow = 1;
+    bool showFps = true;
+
+    auto start_attract = [&]() {
+        if (connected) { client_stop(); connected = false; }
+        game_init(6, 0.6f, false);
+        mode = MODE_ATTRACT;
+        menu_show(SCR_MAIN);
+        plat_capture(false);
+    };
+    auto start_local = [&]() {
+        if (connected) { client_stop(); connected = false; }
+        game_init(g_set.bots, g_set.skill, true);
+        mode = MODE_LOCAL;
+        menu_show(SCR_NONE);
+        menu_set_status("");
+        helpT = 12;
+        if (!offscreen) plat_capture(true);
+    };
+    auto start_online = [&](const char *host) -> bool {
+        if (connected) { client_stop(); connected = false; }
+        game_init(0, 0.5f, false);
+        G.isClient = true;
+        if (!client_start(host, g_set.name)) {
+            char b[64];
+            snprintf(b, sizeof(b), "CANNOT RESOLVE %s", host);
+            menu_set_status(b);
+            start_attract();
+            menu_show(SCR_ONLINE);
+            return false;
+        }
+        connected = true;
+        mode = MODE_ONLINE;
+        menu_show(SCR_NONE);
+        menu_set_status("");
+        helpT = 12;
+        if (!offscreen) plat_capture(true);
+        return true;
+    };
+
+    if (connectTo) start_online(connectTo);
+    else if (startLocal) start_local();
+    else if (smoke > 0 || (shot && !shotMenu)) { game_init(g_set.bots, g_set.skill, false); mode = MODE_ATTRACT; }
+    else start_attract();
+
+    double last = plat_time(), startT = last, fpsLast = last;
     int fpsFrames = 0, totalFrames = 0;
     float fps = 0;
     View specView;
     specView.pos = havePos ? shotPos : v3(6, 40, 6);
     specView.rot = qlook((haveLook ? shotLook : v3(32, 32, 32)) - specView.pos, v3(0, 1, 0));
-    specView.fovX = fovDeg * PI / 180;
+    specView.fovX = g_set.fov * PI / 180;
 
     while (!g_plat.quit) {
         plat_pump();
@@ -253,23 +304,54 @@ int main(int argc, char **argv) {
         if (shot) dt = 1.0f / 60.0f;
         dt = clampf(dt, 0.0f, 0.05f);
 
-        if (in.pressed[K_ESC]) plat_capture(false);
-        if (in.pressed[K_F11]) plat_toggle_fullscreen();
+        // ---- HUD grid geometry (menus need it for mouse hit tests) ----
+        int ow = g_plat.width, oh = g_plat.height;
+        int gs = oh >= 1400 ? 4 : (oh >= 900 ? 3 : 2);
+        s_cols = (ow > 0 ? ow : 1) / (6 * gs);
+        s_rows = (oh > 0 ? oh : 1) / (9 * gs);
+        if (s_cols * s_rows > TEXT_CHARS) s_rows = TEXT_CHARS / s_cols;
+        hud_clear();
+
+        // ---- menus ----
+        bool menuOpen = menu_screen() != SCR_NONE;
+        if (menuOpen) {
+            MenuAction a = menu_frame(in, gs, mode == MODE_ONLINE);
+            if (a == MA_QUIT) break;
+            if (a == MA_PLAY_LOCAL) start_local();
+            if (a == MA_CONNECT) start_online(g_set.server);
+            if (a == MA_MAIN_MENU) start_attract();
+            if (a == MA_RESUME) { menu_show(SCR_NONE); plat_capture(true); }
+        } else if (mode != MODE_ATTRACT && in.pressed[K_ESC]) {
+            menu_show(SCR_PAUSE);
+            plat_capture(false);
+        } else if (mode != MODE_ATTRACT && !g_plat.captured && in.pressed[K_MOUSE1] && g_plat.focused) {
+            plat_capture(true);
+            in.down[K_MOUSE1] = false;  // the click that grabs the mouse doesn't fire
+        }
+        menuOpen = menu_screen() != SCR_NONE;
+        G.trailsOn = g_set.trails;
+        audio_set_volume(g_set.volume);
+        if (in.pressed[K_F11]) { g_set.fullscreen = !g_set.fullscreen; plat_toggle_fullscreen(); settings_save(); }
         if (in.pressed[K_F1]) showFps = !showFps;
-        if (in.pressed[K_F2]) {
-            quality = (quality + 1) % 4;
-            snprintf(toastText, sizeof(toastText), "Quality: %s", quality == 0 ? "low (50%)" : quality == 1 ? "medium (75%)" : quality == 2 ? "high (100%)" : "ultra (150% supersampled)");
+        if (!menuOpen && in.pressed[K_F2]) {
+            g_set.quality = (g_set.quality + 1) % 4;
+            snprintf(toastText, sizeof(toastText), "Quality: %s", g_set.quality == 0 ? "low (50%)" : g_set.quality == 1 ? "medium (75%)" : g_set.quality == 2 ? "high (100%)" : "ultra (150% supersampled)");
             toast = 2.0f;
+            settings_save();
         }
-        if (in.pressed[K_F3]) {
-            G.trailsOn = !G.trailsOn;
-            snprintf(toastText, sizeof(toastText), "Rail trails %s", G.trailsOn ? "on" : "off");
+        if (!menuOpen && in.pressed[K_F3]) {
+            g_set.trails = !g_set.trails;
+            snprintf(toastText, sizeof(toastText), "Rail trails %s", g_set.trails ? "on" : "off");
             toast = 2.0f;
+            settings_save();
         }
+
+        // ---- simulation ----
         bool spectate = G.me < 0;
-        bool controlMe = g_plat.captured && !spectate;
-        game_update(dt);
-        if (connectTo) {
+        bool controlMe = g_plat.captured && !spectate && !menuOpen;
+        bool paused = mode == MODE_LOCAL && menuOpen;
+        if (!paused) game_update(dt);
+        if (mode == MODE_ONLINE) {
             PlayerCmd c;
             bool have = (controlMe || netbot) && client_state() == CL_PLAYING && G.me >= 0;
             if (have && netbot) {
@@ -278,92 +360,99 @@ int main(int argc, char **argv) {
                 fake.mdy = 90.0f * sinf((float)G.time) * dt;
                 fake.down[K_W] = fake.down[K_MOUSE1] = true;
                 c = make_cmd(fake, G.pl[G.me].rot, dt, 0.0011f, client_next_seq());
-            } else if (have) c = make_cmd(in, G.pl[G.me].rot, dt, sens, client_next_seq());
+            } else if (have) c = make_cmd(in, G.pl[G.me].rot, dt, g_set.sens, client_next_seq());
             client_frame(have ? &c : NULL);
             spectate = G.me < 0;
-        } else if (controlMe) {
-            PlayerCmd c = make_cmd(in, G.pl[G.me].rot, dt, sens, ++localSeq);
+        } else if (mode == MODE_LOCAL && controlMe) {
+            PlayerCmd c = make_cmd(in, G.pl[G.me].rot, dt, g_set.sens, ++localSeq);
             player_cmd(G.me, c);
         }
         helpT -= dt;
         toast -= dt;
-        if (helpT < 0) showHelp = false;
 
+        // ---- camera ----
         static Player nobody;
         const Player &me = G.me >= 0 ? G.pl[G.me] : nobody;
         float zt = (in.down[K_MOUSE2] && controlMe) ? 1.0f : 0.0f;
         zoom += (zt - zoom) * (1.0f - expf(-dt * 14.0f));
         View view;
-        if (spectate && follow >= 0 && follow < G.nPl && G.pl[follow].active) {
-            const Player &f = G.pl[follow];
+        int chase = follow;
+        if (mode == MODE_ATTRACT && follow < 0 && !havePos && G.nPl > 0) {
+            // behind the menu: a chase camera that hops between bots
+            attractT += dt;
+            if (attractT > 9.0f || !G.pl[attractFollow].active) {
+                attractT = 0;
+                attractFollow = (attractFollow + 1) % G.nPl;
+            }
+            chase = attractFollow;
+        }
+        if (spectate && chase >= 0 && chase < G.nPl && G.pl[chase].active) {
+            const Player &f = G.pl[chase];
             view.pos = wrap(f.pos - qfwd(f.rot) * 3.2f + qup(f.rot) * 1.1f + qright(f.rot) * 1.6f);
             view.rot = qlook(nearest_delta(view.pos, f.pos), qup(f.rot));
-            view.fovX = 75 * PI / 180;
+            view.fovX = 80 * PI / 180;
         } else if (spectate) view = specView;
         else {
-            view.pos = connectTo && me.alive ? wrap(me.pos + me.vel * client_pending_dt()) : me.pos;
+            view.pos = mode == MODE_ONLINE && me.alive ? wrap(me.pos + me.vel * client_pending_dt()) : me.pos;
             view.rot = me.rot;
-            float base = fovDeg * PI / 180, zoomed = 50.0f * PI / 180;
+            float base = g_set.fov * PI / 180, zoomed = 50.0f * PI / 180;
             view.fovX = lerpf(base, zoomed, zoom);
         }
 
-        int ow = g_plat.width, oh = g_plat.height;
         int rw, rh;
-        float sc = shot ? scale : qscale[quality];
+        float sc = scale > 0 ? scale : qscale[g_set.quality];
         vkr_render_size(sc, &rw, &rh);
-        build_scene(view, rw, rh, ow > 0 ? ow : 1, oh > 0 ? oh : 1, quality, zoom);
+        build_scene(view, rw, rh, ow > 0 ? ow : 1, oh > 0 ? oh : 1, g_set.quality, menuOpen ? 1.0f : 0.0f);
 
         // ---- HUD ----
-        int gs = oh >= 1400 ? 4 : (oh >= 900 ? 3 : 2);
-        s_cols = ow / (6 * gs);
-        s_rows = oh / (9 * gs);
-        if (s_cols * s_rows > TEXT_CHARS) s_rows = TEXT_CHARS / s_cols;
         S.hud[0] = s_cols; S.hud[1] = s_rows; S.hud[2] = gs;
-        hud_clear();
-        S.hudcol[0] = spectate ? 1.0f : clampf(1.0f - me.reload / RAIL_COOLDOWN, 0, 1);
+        bool hudOn = !spectate && !menuOpen;
+        S.hudcol[0] = hudOn ? clampf(1.0f - me.reload / RAIL_COOLDOWN, 0, 1) : -1.0f;
         S.hudcol[1] = 0;
-        S.hudcol[2] = G.hitMarker;
+        S.hudcol[2] = hudOn ? G.hitMarker : 0.0f;
         S.hudcol[3] = (!spectate && !me.alive) ? 1.0f : 0.0f;
         char buf[128];
-        if (!spectate) {
+        if (hudOn) {
             int leader = -1;
             for (int i = 0; i < G.nPl; i++)
                 if (i != G.me && G.pl[i].active && (leader < 0 || G.pl[i].frags > G.pl[leader].frags)) leader = i;
             snprintf(buf, sizeof(buf), "FRAGS %d", me.frags);
             hud_right(1, buf, true);
             if (leader >= 0) {
-                snprintf(buf, sizeof(buf), "BEST BOT %s %d", G.pl[leader].name, G.pl[leader].frags);
+                snprintf(buf, sizeof(buf), "BEST %s %d", G.pl[leader].name, G.pl[leader].frags);
                 hud_right(2, buf);
             }
             snprintf(buf, sizeof(buf), "LIMIT %d", FRAG_LIMIT);
             hud_right(3, buf);
             snprintf(buf, sizeof(buf), "BOOST %s", me.boostCd <= 0 ? "READY" : "...");
             hud_put(1, s_rows - 2, buf, me.boostCd <= 0);
-            if (!me.alive) {
+            if (!me.alive && mode != MODE_ATTRACT) {
                 hud_center(s_rows / 2 - 4, "YOU WERE RAILED", true);
                 hud_center(s_rows / 2 + 4, me.respawn > 0 ? "RESPAWNING..." : "CLICK TO RESPAWN");
             }
-            if (!g_plat.captured) hud_center(s_rows / 2 + 6, "CLICK TO PLAY   (ESC RELEASES THE MOUSE)", true);
+            if (!g_plat.captured) hud_center(s_rows / 2 + 6, "CLICK TO PLAY   (ESC FOR THE MENU)", true);
         }
         int row = 1;
         if (showFps) {
-            snprintf(buf, sizeof(buf), "POTARK  %3.0f FPS  %dx%d", fps, rw, rh);
+            snprintf(buf, sizeof(buf), "%3.0f FPS  %dx%d", fps, rw, rh);
             hud_put(1, row++, buf);
         }
-        for (int i = 0; i < 6; i++)
-            if (G.kills[i].text[0] && G.kills[i].age < 5.0f) hud_put(1, row++ + 1, G.kills[i].text);
-        if (G.matchOver > 0) {
-            snprintf(buf, sizeof(buf), "%s WINS THE MATCH", G.winner);
-            hud_center(s_rows / 2 - 6, buf, true);
+        if (!menuOpen) {
+            for (int i = 0; i < 6; i++)
+                if (G.kills[i].text[0] && G.kills[i].age < 5.0f) hud_put(1, row++ + 1, G.kills[i].text);
+            if (G.matchOver > 0) {
+                snprintf(buf, sizeof(buf), "%s WINS THE MATCH", G.winner);
+                hud_center(s_rows / 2 - 6, buf, true);
+            }
+            if (toast > 0) hud_center(s_rows - 4, toastText, true);
         }
-        if (toast > 0) hud_center(s_rows - 4, toastText, true);
-        if (connectTo) {
+        if (mode == MODE_ONLINE && !menuOpen) {
             ClientState cs = client_state();
             if (cs == CL_CONNECTING) hud_center(s_rows / 2 - 2, "CONNECTING...", true);
-            if (cs == CL_FULL) hud_center(s_rows / 2 - 2, "SERVER IS FULL", true);
-            if (cs == CL_LOST) hud_center(s_rows / 2 - 2, "CONNECTION LOST", true);
+            if (cs == CL_FULL) hud_center(s_rows / 2 - 2, "SERVER IS FULL (ESC FOR THE MENU)", true);
+            if (cs == CL_LOST) hud_center(s_rows / 2 - 2, "CONNECTION LOST (ESC FOR THE MENU)", true);
         }
-        if ((in.down[K_TAB] || G.matchOver > 0) && !spectate) {
+        if (!menuOpen && !spectate && (in.down[K_TAB] || G.matchOver > 0)) {
             int order[MAXP], n = 0;
             for (int i = 0; i < G.nPl; i++) if (G.pl[i].active) order[n++] = i;
             for (int a = 0; a < n; a++)
@@ -377,9 +466,9 @@ int main(int argc, char **argv) {
                 hud_center(r0 + k + 1, buf, order[k] == G.me);
             }
         }
-        if (showHelp && !spectate) {
+        if (helpT > 0 && hudOn) {
             const char *help[] = {"WASD MOVE   SPACE/CTRL UP/DOWN   Q/E ROLL   SHIFT BOOST",
-                                  "LMB FIRE   RMB ZOOM   TAB SCORES   F2 QUALITY   F3 TRAILS   F11 FULLSCREEN",
+                                  "LMB FIRE   RMB ZOOM   TAB SCORES   ESC MENU   F2 QUALITY   F3 TRAILS",
                                   "THE CUBE WRAPS: SHOOT THE COPIES, THE RAIL FOLLOWS THROUGH THE WALLS"};
             for (int i = 0; i < 3; i++) hud_center(s_rows - 9 + i, help[i], i == 2);
         }
@@ -390,9 +479,6 @@ int main(int argc, char **argv) {
         if (doShot) { printf("saved %s\n", shot); break; }
 
         fpsFrames++;
-        fpsT += dt;
-        if (now - fpsT > 0) {}
-        static double fpsLast = 0;
         if (now - fpsLast >= 0.5) {
             fps = (float)(fpsFrames / (now - fpsLast));
             fpsFrames = 0;
@@ -405,7 +491,8 @@ int main(int argc, char **argv) {
             break;
         }
     }
-    if (connectTo) client_stop();
+    if (connected) client_stop();
+    if (!offscreen) settings_save();  // test runs never touch the player's settings
     audio_shutdown();
     vkr_shutdown();
     plat_shutdown();

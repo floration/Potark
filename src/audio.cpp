@@ -21,6 +21,8 @@ struct Voice {
 static Voice s_v[MAXV];
 static float s_padPh[4];
 static float s_padT;
+static float s_master = 0.8f;
+void audio_set_volume(float v) { s_master = v; }
 
 static float noise(uint32_t &s) {
     s ^= s << 13; s ^= s >> 17; s ^= s << 5;
@@ -131,8 +133,8 @@ static void fill(float *st, int frames) {
             l += s * (1.0f - v.pan) * 0.5f;
             r += s * (1.0f + v.pan) * 0.5f;
         }
-        st[i * 2] = l * 0.7f;
-        st[i * 2 + 1] = r * 0.7f;
+        st[i * 2] = l * 0.875f * s_master;
+        st[i * 2 + 1] = r * 0.875f * s_master;
     }
 }
 

@@ -66,7 +66,8 @@ struct XColor { unsigned long pixel; unsigned short red, green, blue; char flags
     F(int, XSendEvent, (Display *, Window, Bool, long, XEvent *)) \
     F(int, XDestroyWindow, (Display *, Window)) \
     F(int, XMoveWindow, (Display *, Window, int, int)) \
-    F(Bool, XkbSetDetectableAutoRepeat, (Display *, Bool, Bool *))
+    F(Bool, XkbSetDetectableAutoRepeat, (Display *, Bool, Bool *)) \
+    F(int, XLookupString, (XKeyEvent *, char *, int, KeySym *, void *))
 
 #define DECL(r, n, a) typedef r(*PFN_##n) a; static PFN_##n p##n;
 X_FUNCS(DECL)
@@ -98,6 +99,7 @@ static Key map_sym(KeySym s) {
     case ' ': return K_SPACE;
     case 0xffe3: case 0xffe4: return K_CTRL;
     case 0xffe1: case 0xffe2: return K_SHIFT;
+    case 0xff08: return K_BACKSPACE;
     case 0xff09: return K_TAB; case 0xff1b: return K_ESC; case 0xff0d: return K_ENTER;
     case 0xffbe: return K_F1; case 0xffbf: return K_F2; case 0xffc0: return K_F3; case 0xffc8: return K_F11;
     case 0xff52: return K_UP; case 0xff54: return K_DOWN; case 0xff51: return K_LEFT; case 0xff53: return K_RIGHT;
@@ -156,6 +158,8 @@ void plat_pump() {
     memset(g_plat.in.pressed, 0, sizeof(g_plat.in.pressed));
     g_plat.in.mdx = g_plat.in.mdy = 0;
     g_plat.in.wheel = 0;
+    g_plat.in.ntext = 0;
+    memset(g_plat.in.text, 0, sizeof(g_plat.in.text));
     while (pXPending(s_dpy)) {
         XEvent e;
         pXNextEvent(s_dpy, &e);
@@ -166,13 +170,18 @@ void plat_pump() {
             if (d && s == 0xff0d && (e.xkey.state & 8)) { plat_toggle_fullscreen(); break; }
             if (d && s == 0xffc1 && (e.xkey.state & 8)) { g_plat.quit = true; break; } // Alt+F4
             set_key(map_sym(s), d);
+            if (d) {
+                char tb[8];
+                int n = pXLookupString(&e.xkey, tb, sizeof(tb), NULL, NULL);
+                for (int i = 0; i < n; i++)
+                    if (tb[i] >= 32 && tb[i] < 127 && g_plat.in.ntext < 31) g_plat.in.text[g_plat.in.ntext++] = tb[i];
+            }
             break;
         }
         case 4: case 5: {
             bool d = e.type == 4;
             unsigned b = e.xbutton.button;
             if (b == 1) {
-                if (d && !g_plat.captured) { plat_capture(true); break; }
                 set_key(K_MOUSE1, d);
             } else if (b == 3) set_key(K_MOUSE2, d);
             else if (b == 4 && d) g_plat.in.wheel += 1;
@@ -189,6 +198,7 @@ void plat_pump() {
                 }
             }
             s_lastX = e.xmotion.x; s_lastY = e.xmotion.y;
+            g_plat.in.mx = e.xmotion.x; g_plat.in.my = e.xmotion.y;
             break;
         case 9: g_plat.focused = true; break;
         case 10:
