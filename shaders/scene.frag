@@ -1,6 +1,6 @@
 #version 450
 // Potark scene renderer: one full-screen ray tracer.
-// The play cube [0,L)^3 is periodic: a ray that leaves through a face re-enters through the opposite
+// The play room is periodic (space modulo a lattice): a ray that leaves through a face re-enters through the opposite
 // face with the same direction, which draws the endless lattice of cube copies (exactly how shots travel).
 // Style target: classic Bryce 3D renders: chrome and glossy spheres, checker floors, procedural
 // rock/marble, gradient skies with haze.
@@ -13,6 +13,7 @@ layout(location = 0) out vec4 outColor;
 #define MAXT 16
 #define MAXF 16
 #define TEXTU4 600
+#define MAXSEG 160
 
 layout(std140, binding = 0) uniform Scene {
     vec4 cam_pos;    // xyz camera (cell coords), w = L
@@ -36,7 +37,10 @@ layout(std140, binding = 0) uniform Scene {
     vec4 fcol[MAXF];       // rgb, intensity
     uvec4 font[32];
     uvec4 text[TEXTU4];
-    uvec4 grid[512];   // per sub-cell: sphere mask lo/hi, box mask, lattice axes
+    vec4 lat[3];       // lattice basis vectors; lat[0].w = room scale
+    vec4 latinv[3];    // rows of the inverse basis
+    vec4 segs[MAXSEG * 2]; // room-edge beams: a, b
+    uvec4 grid[1024];  // per sub-cell: (sph lo, sph hi, boxes, beams 0) (beams 1..4)
 } S;
 
 #define MAT_CHROME 0
@@ -196,40 +200,44 @@ float iShip(vec3 roW, vec3 rdW, vec3 c, vec4 q, out vec3 nW, out float part) {
 }
 
 // ---------------- periodic grid traversal ----------------
-// The cube is split into GN^3 sub-cells, each with bitmasks of the objects that overlap it (built on the
-// CPU every frame, already wrapped). A 3D DDA walks the ray through unwrapped sub-cell coordinates and
-// looks the masks up modulo GN, so the walk itself wraps through the cube faces. In each sub-cell the
-// image of an object nearest to that sub-cell is tested, so copies in every tile come for free.
+// The play space is R^3 modulo a lattice. Its fundamental cell, in lattice coordinates u = B^-1 x in
+// [0,1)^3, is split into GN^3 sub-cells, each with bitmasks of the objects overlapping it (built on the
+// CPU every frame, already wrapped). A 3D DDA walks the ray through unwrapped sub-cell coordinates in
+// lattice space and looks the masks up modulo GN, so the walk wraps through the room's faces by itself.
+// In each sub-cell the image of an object nearest to that sub-cell is tested, so every copy comes free.
 #define GN 8
 
-vec3 wrapPos(vec3 p) { return p - L * floor(p / L); }
+vec3 toU(vec3 p) { return vec3(dot(S.latinv[0].xyz, p), dot(S.latinv[1].xyz, p), dot(S.latinv[2].xyz, p)); }
+vec3 fromU(vec3 u) { return S.lat[0].xyz * u.x + S.lat[1].xyz * u.y + S.lat[2].xyz * u.z; }
+vec3 imageOff(vec3 usc, vec3 c) { return fromU(round(usc - toU(c))); }
 
 bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
-    float CS = L / float(GN);
-    vec3 inv = 1.0 / rd;
-    ivec3 cell = ivec3(floor(ro / CS));
-    ivec3 stp = ivec3(sign(rd));
-    vec3 tMax = (vec3(cell + max(stp, ivec3(0))) * CS - ro) * inv;
-    vec3 tDelta = abs(CS * inv);
+    vec3 uo = toU(ro), ud = toU(rd);
+    vec3 inv = 1.0 / ud;
+    ivec3 cell = ivec3(floor(uo * float(GN)));
+    ivec3 stp = ivec3(sign(ud));
+    vec3 tMax = (vec3(cell + max(stp, ivec3(0))) / float(GN) - uo) * inv;
+    vec3 tDelta = abs(inv / float(GN));
     for (int a = 0; a < 3; a++) if (stp[a] == 0) { tMax[a] = 1e30; tDelta[a] = 1e30; }
     h.t = 1e30;
     bool found = false;
     float lr = S.misc.x;
-    for (int it = 0; it < 400; it++) {
+    for (int it = 0; it < 600; it++) {
         float tExit = min(min(tMax.x, tMax.y), tMax.z);
         float tLim = min(tExit, maxDist);
         ivec3 m = cell & (GN - 1);
-        uvec4 msk = S.grid[(m.z * GN + m.y) * GN + m.x];
-        if ((msk.x | msk.y | msk.z | msk.w) != 0u) {
-            vec3 sc = (vec3(cell) + 0.5) * CS;
+        int gi = ((m.z * GN + m.y) * GN + m.x) * 2;
+        uvec4 m0 = S.grid[gi], m1 = S.grid[gi + 1];
+        if ((m0.x | m0.y | m0.z | m0.w | m1.x | m1.y | m1.z | m1.w) != 0u) {
+            vec3 usc = (vec3(cell) + 0.5) / float(GN);
             for (int w = 0; w < 2; w++) {
-                uint bits = w == 0 ? msk.x : msk.y;
+                uint bits = w == 0 ? m0.x : m0.y;
                 while (bits != 0u) {
                     int b = findLSB(bits);
                     bits &= bits - 1u;
                     int i = w * 32 + b;
                     vec4 s = S.spheres[i];
-                    vec3 c = s.xyz + L * round((sc - s.xyz) / L);
+                    vec3 c = s.xyz + imageOff(usc, s.xyz);
                     int mat = int(S.smat[i].w);
                     if (mat == MAT_PLAYER) {
                         // the camera sits inside its own ship: skip that one image, keep all the others
@@ -261,12 +269,12 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
                     }
                 }
             }
-            uint bb = msk.z;
+            uint bb = m0.z;
             while (bb != 0u) {
                 int i = findLSB(bb);
                 bb &= bb - 1u;
                 vec3 bc = S.boxes[i * 2].xyz;
-                vec3 c = bc + L * round((sc - bc) / L);
+                vec3 c = bc + imageOff(usc, bc);
                 vec3 n;
                 float t = iBox(ro, rd, c, S.boxes[i * 2 + 1].xyz, n);
                 if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
@@ -274,29 +282,30 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
                     h.n = n;
                     h.mat = int(S.bmat[i].w);
                     h.col = S.bmat[i].rgb;
-                    h.ext = vec4(0);
+                    h.ext = vec4(bc, 0.0);  // canonical centre: checkers line up across the wrap
                     h.center = c;
                     found = true;
                 }
             }
-            // lattice beams on the cube edges (bit ax set: this sub-cell touches an edge parallel to axis ax)
-            for (int ax = 0; ax < 3; ax++) {
-                if ((msk.w & (1u << ax)) == 0u) continue;
-                int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
-                vec2 cp = vec2(L * round(sc[a1] / L), L * round(sc[a2] / L));
-                float t = iCyl2(vec2(ro[a1], ro[a2]) - cp, vec2(rd[a1], rd[a2]), lr);
-                if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
-                    vec3 p = ro + rd * t;
-                    vec3 n = vec3(0);
-                    n[a1] = p[a1] - cp.x;
-                    n[a2] = p[a2] - cp.y;
-                    h.t = t;
-                    h.n = normalize(n);
-                    h.mat = MAT_LATTICE;
-                    h.col = vec3(0.95, 0.78, 0.42);
-                    h.ext = vec4(0);
-                    h.center = p;
-                    found = true;
+            // the room's edges: chrome-gold beams (capsule pieces)
+            for (int w = 0; w < 5; w++) {
+                uint bits = w == 0 ? m0.w : m1[w - 1];
+                while (bits != 0u) {
+                    int i = w * 32 + findLSB(bits);
+                    bits &= bits - 1u;
+                    vec3 a = S.segs[i * 2].xyz, b = S.segs[i * 2 + 1].xyz;
+                    vec3 off = imageOff(usc, (a + b) * 0.5);
+                    vec3 n;
+                    float t = iCapsule(ro, rd, a + off, b + off, lr, n);
+                    if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
+                        h.t = t;
+                        h.n = normalize(n);
+                        h.mat = MAT_LATTICE;
+                        h.col = vec3(0.95, 0.78, 0.42);
+                        h.ext = vec4(0);
+                        h.center = (a + b) * 0.5 + off;
+                        found = true;
+                    }
                 }
             }
             if (found && (anyHit || h.t <= tExit + 1e-3)) return true;
@@ -315,7 +324,7 @@ vec3 flashGlow(vec3 ro, vec3 rd, float tmax) {
     for (int i = 0; i < S.counts.w; i++) {
         vec3 p0 = S.flashes[i].xyz;
         vec3 d = p0 - ro;
-        d -= L * round(d / L);
+        d -= fromU(round(toU(d)));
         float r = S.flashes[i].w;
         float t = clamp(dot(d, rd), 0.0, tmax);
         vec3 q = rd * t - d;
@@ -334,7 +343,7 @@ bool shadowed(vec3 p, vec3 n) {
 struct Surf { vec3 albedo; float refl; float spec; float shin; vec3 emit; vec3 n; float diffuse; };
 
 Surf material(Hit h, vec3 pu, vec3 rd) {
-    vec3 p = wrapPos(pu);
+    vec3 p = pu - h.center;  // patterns live in the object's own frame, so every copy matches
     Surf s;
     s.n = h.n;
     s.albedo = h.col;
@@ -355,7 +364,7 @@ Surf material(Hit h, vec3 pu, vec3 rd) {
     } else if (h.mat == MAT_GLOSSY) {
         s.refl = 0.12; s.spec = 0.9; s.shin = 90.0;
     } else if (h.mat == MAT_CHECKER) {
-        vec3 q = floor(p / 3.0);
+        vec3 q = floor((p + h.ext.xyz) / 4.0 + 0.001);
         float c = mod(q.x + q.y + q.z, 2.0);
         s.albedo = mix(vec3(0.95, 0.95, 0.92), h.col, c);
         s.refl = 0.14; s.spec = 0.8; s.shin = 80.0;
@@ -494,7 +503,7 @@ vec4 hudText(vec2 px) {
 }
 
 void main() {
-    L = S.cam_pos.w;
+    L = S.lat[0].w;
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 rd = normalize(S.cam_fwd.xyz + S.cam_right.xyz * ndc.x * S.cam_right.w - S.cam_up.xyz * ndc.y * S.cam_up.w);
     vec3 ro = S.cam_pos.xyz;
@@ -507,7 +516,7 @@ void main() {
     if (hit) {
         vec3 p = ro + rd * h.t;
         Surf s = material(h, p, rd);
-        float lod = smoothstep(L * 1.2, L * 4.0, h.t);
+        float lod = smoothstep(L * 1.0, L * 3.0, h.t);
         s.spec *= 1.0 - lod;
         if (lod > 0.0) {
             // far away: replace mirror detail by an average sky reflection
@@ -515,14 +524,14 @@ void main() {
             s.albedo = mix(s.albedo, s.albedo * (s.diffuse + s.refl * 1.2) + avg * s.refl * 0.3, lod * (s.refl > 0.5 ? 1.0 : 0.0));
             s.diffuse = mix(s.diffuse, 1.0, lod * (s.refl > 0.5 ? 1.0 : 0.0));
         }
-        col = lightSurf(s, p, rd, h.t < maxDist * 0.5);
+        col = lightSurf(s, p, rd, h.t < L * 2.5);
         float fres = s.refl + (1.0 - s.refl) * pow(clamp(1.0 - dot(-rd, s.n), 0.0, 1.0), 5.0) * (s.refl > 0.05 ? 0.6 : 0.1);
         fres *= 1.0 - lod;
         if (fres > 0.03) {
             vec3 rr = reflect(rd, s.n);
             Hit h2;
             vec3 rc;
-            float rmax = S.misc.z > 0.5 ? L * 2.5 : L;
+            float rmax = S.misc.z > 0.5 ? L * 1.5 : L * 0.75;
             if (traceGrid(p + s.n * 0.01, rr, rmax, false, h2)) {
                 vec3 p2 = p + s.n * 0.01 + rr * h2.t;
                 Surf s2 = material(h2, p2, rr);

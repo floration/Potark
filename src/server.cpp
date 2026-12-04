@@ -51,6 +51,7 @@ static void send_snapshot(const Client &c) {
     PacketW w;
     header(w, MSG_SNAP);
     w.put(G.tick);
+    w.put((uint8_t)G.map);
     w.put(G.pl[c.slot].lastSeq);
     w.put(G.matchOver);
     char win[16] = {};
@@ -131,6 +132,7 @@ static void handle(const NetAddr &from, const uint8_t *data, int len, double now
         header(w, MSG_WELCOME);
         w.put((uint8_t)s_cl[ci].slot);
         w.put(G.tick);
+        w.put((uint8_t)G.map);
         net_send(s_sock, from, w.buf, w.n);
         send_info(from);
         return;
@@ -172,12 +174,16 @@ int main(int argc, char **argv) {
     int port = DEFAULT_PORT, bots = 5;
     float skill = 0.5f;
     bool local = false;
+    int map = 0;
+    bool rotate = true;
     for (int i = 1; i < argc; i++) {
         bool more = i + 1 < argc;
         if (!strcmp(argv[i], "-port") && more) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-bots") && more) bots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-skill") && more) skill = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "-local")) local = true;
+        else if (!strcmp(argv[i], "-map") && more) map = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-norotate")) rotate = false;
         else if (!strcmp(argv[i], "-name") && more) snprintf(s_name, sizeof(s_name), "%s", argv[++i]);
         else { usage(); return 0; }
     }
@@ -187,9 +193,10 @@ int main(int argc, char **argv) {
     if (!net_init()) { fprintf(stderr, "network init failed\n"); return 1; }
     s_sock = net_open((uint16_t)port, local);
     if (s_sock < 0) { fprintf(stderr, "cannot bind UDP port %d\n", port); return 1; }
-    game_init(bots, skill, false);
+    game_init(bots, skill, false, map);
     G.isServer = true;
-    printf("%s listening on UDP %d with %d bots\n", s_name, port, bots);
+    G.rotateMaps = rotate;
+    printf("%s listening on UDP %d with %d bots, map %s%s\n", s_name, port, bots, map_name(G.map), rotate ? " (rotating)" : "");
 
     const double step = 1.0 / TICK_HZ;
     double last = net_time(), acc = 0, lastStatus = last;

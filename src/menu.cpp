@@ -1,12 +1,13 @@
 #include "menu.h"
 #include "platform.h"
 #include "font.h"
+#include "game.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
-Settings g_set = {120.0f, 0.0011f, 2, 5, 0.5f, true, 0.8f, false, "Player", "play.quark.casa"};
+Settings g_set = {120.0f, 0.0011f, 2, 5, 0.5f, true, 0.8f, false, "Player", "play.quark.casa", 0};
 static const char *CFG = "potark.cfg";
 
 void settings_load() {
@@ -28,6 +29,7 @@ void settings_load() {
         else if (!strcmp(line, "volume")) g_set.volume = (float)atof(v);
         else if (!strcmp(line, "fullscreen")) g_set.fullscreen = atoi(v) != 0;
         else if (!strcmp(line, "name")) snprintf(g_set.name, sizeof(g_set.name), "%s", v);
+        else if (!strcmp(line, "map")) g_set.map = atoi(v);
         else if (!strcmp(line, "server")) snprintf(g_set.server, sizeof(g_set.server), "%s", v);
     }
     fclose(f);
@@ -40,9 +42,9 @@ void settings_load() {
 void settings_save() {
     FILE *f = fopen(CFG, "w");
     if (!f) return;
-    fprintf(f, "fov=%g\nsens=%g\nquality=%d\nbots=%d\nskill=%g\ntrails=%d\nvolume=%g\nfullscreen=%d\nname=%s\nserver=%s\n",
+    fprintf(f, "fov=%g\nsens=%g\nquality=%d\nbots=%d\nskill=%g\ntrails=%d\nvolume=%g\nfullscreen=%d\nname=%s\nserver=%s\nmap=%d\n",
             g_set.fov, g_set.sens, g_set.quality, g_set.bots, g_set.skill, g_set.trails ? 1 : 0, g_set.volume,
-            g_set.fullscreen ? 1 : 0, g_set.name, g_set.server);
+            g_set.fullscreen ? 1 : 0, g_set.name, g_set.server, g_set.map);
     fclose(f);
 }
 
@@ -130,15 +132,29 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
 
     if (s_scr == SCR_MAIN) {
         big_text(top, "POTARK");
-        hud_center(top + 9, "INSTAGIB IN A WRAPPING CUBE");
+        hud_center(top + 9, "INSTAGIB IN A WRAPPING ROOM");
+        snprintf(it[0].label, sizeof(it[0].label), "MAP  < %s >", map_name(g_set.map));
         const char *labels[] = {"PLAY LOCAL", "PLAY ONLINE", "SETTINGS", "QUIT"};
-        for (int i = 0; i < 4; i++) { snprintf(it[i].label, sizeof(it[0].label), "%s", labels[i]); it[i].row = top + 13 + i * 2; }
-        int h = list(it, 4, in, mcol, mrow);
-        if (h == 0) act = MA_PLAY_LOCAL;
-        if (h == 1 && g_set.server[0]) act = MA_CONNECT;   // straight to the configured server
-        if (h == 2) menu_show(SCR_SETTINGS);
-        if (h == 3) act = MA_QUIT;
-        if (s_status[0]) hud_center(top + 22, s_status, true);
+        for (int i = 0; i < 4; i++) snprintf(it[i + 1].label, sizeof(it[0].label), "%s", labels[i]);
+        for (int i = 0; i < 5; i++) it[i].row = top + 12 + i * 2 + (i > 0 ? 1 : 0);
+        bool left = false;
+        int h = list(it, 5, in, mcol, mrow, &left);
+        int dir = 0;
+        if (h == 0) dir = (in.pressed[K_MOUSE1] && left) ? -1 : 1;
+        if (s_sel == 0 && (in.pressed[K_LEFT] || in.pressed[K_A])) dir = -1;
+        if (s_sel == 0 && (in.pressed[K_RIGHT] || in.pressed[K_D])) dir = 1;
+        if (dir) {
+            g_set.map = (g_set.map + dir + map_count()) % map_count();
+            settings_save();
+            act = MA_MAP_CHANGED;
+        }
+        snprintf(b, sizeof(b), "(%s)", map_shape(g_set.map));
+        hud_center(top + 13, b);
+        if (h == 1) act = MA_PLAY_LOCAL;
+        if (h == 2 && g_set.server[0]) act = MA_CONNECT;   // straight to the configured server; it picks the map
+        if (h == 3) menu_show(SCR_SETTINGS);
+        if (h == 4) act = MA_QUIT;
+        if (s_status[0]) hud_center(top + 24, s_status, true);
         hud_center(rows - 2, "ARROWS OR MOUSE TO PICK, ENTER OR CLICK TO CHOOSE");
     } else if (s_scr == SCR_PAUSE) {
         big_text(top, "PAUSED");

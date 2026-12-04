@@ -1,8 +1,9 @@
 // CPU mirror of the std140 uniform block in shaders/scene.frag. Keep the two in sync.
 #pragma once
 #include <stdint.h>
+#include "lattice.h"
 
-enum { GN = 8, MAXS = 64, MAXB = 24, MAXT = 16, MAXF = 16, TEXTU4 = 600, TEXT_CHARS = TEXTU4 * 16 };
+enum { MAXS = 64, MAXB = 24, MAXT = 16, MAXF = 16, TEXTU4 = 600, TEXT_CHARS = TEXTU4 * 16 };
 
 enum Mat { MAT_CHROME = 0, MAT_GLOSSY, MAT_CHECKER, MAT_ROCK, MAT_EMISSIVE, MAT_MARBLE, MAT_PLAYER, MAT_GOLD, MAT_LATTICE };
 
@@ -28,5 +29,8 @@ struct GpuScene {
     float fcol[MAXF][4];
     uint32_t font[32][4];
     uint8_t text[TEXT_CHARS];
-    uint32_t grid[GN * GN * GN][4];  // sphere mask lo, hi, box mask, lattice axis bits
+    float lat[3][4];      // basis vectors; w of lat[0] = room scale
+    float latinv[3][4];   // rows of the inverse basis
+    float segs[MAXSEG * 2][4];        // room-edge beams: a.xyz radius, b.xyz
+    uint32_t grid[GN * GN * GN * 2][4];  // per sub-cell: (sph lo, sph hi, boxes, beams0) (beams1..4)
 };

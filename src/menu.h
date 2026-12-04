@@ -13,13 +13,14 @@ struct Settings {
     bool fullscreen;
     char name[16];
     char server[64];
+    int map;
 };
 extern Settings g_set;
 void settings_load();
 void settings_save();
 
 enum MenuScreen { SCR_NONE, SCR_MAIN, SCR_ONLINE, SCR_SETTINGS, SCR_PAUSE };
-enum MenuAction { MA_NONE, MA_PLAY_LOCAL, MA_CONNECT, MA_RESUME, MA_MAIN_MENU, MA_QUIT };
+enum MenuAction { MA_NONE, MA_PLAY_LOCAL, MA_CONNECT, MA_RESUME, MA_MAIN_MENU, MA_QUIT, MA_MAP_CHANGED };
 
 void menu_show(MenuScreen s);
 MenuScreen menu_screen();

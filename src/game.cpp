@@ -18,232 +18,190 @@ static const v3 PCOLS[] = {{0.20f, 0.85f, 1.00f}, {1.00f, 0.35f, 0.25f}, {0.45f,
                            {0.85f, 0.40f, 1.00f}, {1.00f, 0.50f, 0.80f}, {0.30f, 1.00f, 0.85f}, {1.00f, 0.60f, 0.20f},
                            {0.60f, 0.70f, 1.00f}, {0.90f, 1.00f, 0.50f}, {1.00f, 1.00f, 1.00f}, {0.60f, 0.30f, 0.20f}};
 
-v3 wrap(v3 p) {
-    for (int a = 0; a < 3; a++) {
-        p[a] = fmodf(p[a], CELL);
-        if (p[a] < 0) p[a] += CELL;
-        if (p[a] >= CELL) p[a] -= CELL;
+// ---------------- spatial grid ----------------
+// The fundamental cell of the lattice, in lattice coordinates u in [0,1)^3, is split into GN^3 sub-cells.
+// Each sub-cell lists (as bitmasks) the spheres, boxes and room-edge beams that overlap it, with their
+// lattice images already folded in. Rays walk this grid with a DDA in lattice coordinates; the sub-cell
+// index is taken modulo GN, so the walk wraps through the room's faces by itself. The renderer uses
+// the very same grid (main.cpp uploads it).
+static void grid_insert(v3 c, v3 half, int word, uint32_t bit) {
+    v3 uc = lat_u(c);
+    int a0[3], a1[3];
+    for (int i = 0; i < 3; i++) {
+        float e = fabsf(LAT.inv[i].x) * half.x + fabsf(LAT.inv[i].y) * half.y + fabsf(LAT.inv[i].z) * half.z;
+        a0[i] = (int)floorf((uc[i] - e) * GN);
+        a1[i] = (int)floorf((uc[i] + e) * GN);
+        if (a1[i] - a0[i] >= GN) a1[i] = a0[i] + GN - 1;
     }
-    return p;
+    for (int z = a0[2]; z <= a1[2]; z++)
+        for (int y = a0[1]; y <= a1[1]; y++)
+            for (int x = a0[0]; x <= a1[0]; x++)
+                G.grid[((z & (GN - 1)) * GN + (y & (GN - 1))) * GN + (x & (GN - 1))][word] |= bit;
 }
 
-v3 nearest_delta(v3 from, v3 to) {
-    v3 d = to - from;
-    for (int a = 0; a < 3; a++) d[a] -= CELL * floorf(d[a] / CELL + 0.5f);
-    return d;
-}
-
-// ---------------- world ----------------
-static void add_static(v3 c, float r, v3 col, int mat) {
-    SphereObj &s = G.statics[G.nStatic++];
-    s.c = c; s.r = r; s.col = col; s.mat = mat; s.vel = v3();
-}
-static void add_box(v3 c, v3 h, v3 col, int mat) {
-    BoxObj &b = G.boxes[G.nBoxes++];
-    b.c = c; b.h = h; b.col = col; b.mat = mat;
-}
-
-static void build_map() {
-    G.nStatic = G.nBoxes = 0;
-    // central checker deck with marble pillars crowned by chrome balls
-    add_box({32, 32, 32}, {10, 1.2f, 10}, {0.10f, 0.28f, 0.75f}, MAT_CHECKER);
-    const float px[4] = {24.5f, 39.5f, 24.5f, 39.5f}, pz[4] = {24.5f, 24.5f, 39.5f, 39.5f};
-    for (int i = 0; i < 4; i++) {
-        add_box({px[i], 38.0f, pz[i]}, {1.2f, 4.8f, 1.2f}, {0.92f, 0.88f, 0.80f}, MAT_MARBLE);
-        add_static({px[i], 45.0f, pz[i]}, 2.2f, {0.95f, 0.95f, 1.0f}, MAT_CHROME);
-    }
-    add_static({32, 24, 32}, 5.0f, {1.0f, 0.78f, 0.36f}, MAT_GOLD);
-    // floating terrain rocks
-    add_static({12, 50, 48}, 8.0f, {1, 1, 1}, MAT_ROCK);
-    add_static({52, 12, 14}, 8.0f, {1, 1, 1}, MAT_ROCK);
-    add_static({12, 59.2f, 48}, 1.1f, {1.0f, 0.55f, 0.2f}, MAT_EMISSIVE);
-    // big mirror ball
-    add_static({50, 50, 54}, 6.0f, {0.92f, 0.95f, 1.0f}, MAT_CHROME);
-    add_static({14, 14, 14}, 3.5f, {0.85f, 0.15f, 0.2f}, MAT_GLOSSY);
-    // marble cover walls
-    add_box({8, 20, 22}, {0.8f, 7.0f, 10.0f}, {0.75f, 0.42f, 0.35f}, MAT_MARBLE);
-    add_box({54, 44, 34}, {10.0f, 7.0f, 0.8f}, {0.40f, 0.62f, 0.55f}, MAT_MARBLE);
-    add_box({44, 8, 50}, {6.0f, 0.8f, 6.0f}, {0.85f, 0.70f, 0.20f}, MAT_CHECKER);
-}
-
-// Moving spheres: spirals and orbits. Every image in the lattice moves with them.
-static void update_movers(double td) {
-    // wrap the clock per motion so float precision holds for days of uptime
-    auto ph = [&](double rate, double period) { return (float)fmod(td * rate, period); };
+void game_build_spatial() {
     int n = 0;
-    // helix A: rides up the Y axis around the deck and wraps from the top face to the bottom face
-    for (int i = 0; i < 8; i++) {
-        float y = fmodf(i * CELL / 8 + ph(5.0, CELL), CELL);
-        float a = 2 * PI * y / CELL + ph(0.25, 2 * PI);
-        SphereObj &s = G.movers[n++];
-        v3 np(32 + 17 * cosf(a), y, 32 + 17 * sinf(a));
-        s.vel = v3();
-        s.c = np; s.r = 2.2f; s.col = {1.0f, 0.55f, 0.12f}; s.mat = MAT_GLOSSY;
+    auto add = [&](v3 c, float r, float hitR, v3 col, int mat, int player) {
+        if (n >= MAXS) return;
+        SphRef &s = G.sph[n++];
+        s.c = c; s.r = r; s.hitR = hitR; s.col = col; s.mat = mat; s.player = player;
+    };
+    for (int i = 0; i < G.nStatic; i++) add(G.statics[i].c, G.statics[i].r, G.statics[i].r, G.statics[i].col, G.statics[i].mat, -1);
+    for (int i = 0; i < G.nMovers; i++) add(G.movers[i].c, G.movers[i].r, G.movers[i].r, G.movers[i].col, G.movers[i].mat, -1);
+    for (int i = 0; i < G.nPl; i++) {
+        const Player &p = G.pl[i];
+        if (p.active && p.alive) add(p.pos, PLAYER_R + 0.15f, PLAYER_R, p.col, MAT_PLAYER, i);
     }
-    // helix B: a tight double spiral of chrome beads along -X
-    for (int i = 0; i < 8; i++) {
-        float x = fmodf(i * CELL / 8 - ph(8.0, CELL) + CELL, CELL);
-        float a = 2 * PI * 2 * x / CELL - ph(0.5, 2 * PI) + (i & 1) * PI;
-        SphereObj &s = G.movers[n++];
-        v3 np(x, 14 + 6 * cosf(a), 52 + 6 * sinf(a));
-        s.c = np; s.r = 1.7f; s.col = {0.9f, 0.92f, 1.0f}; s.mat = MAT_CHROME; s.vel = v3();
+    G.nsph = n;
+    memset(G.grid, 0, sizeof(G.grid));
+    for (int i = 0; i < n; i++) {
+        // players get slack so the grid stays valid while they move between rebuilds
+        float r = G.sph[i].r + (G.sph[i].player >= 0 ? 1.0f : 0.01f);
+        grid_insert(G.sph[i].c, v3(r), i >> 5, 1u << (i & 31));
     }
-    // ring C: glossy beads orbiting in the XY plane
-    for (int i = 0; i < 5; i++) {
-        float a = ph(0.6, 2 * PI) + i * 2 * PI / 5;
-        SphereObj &s = G.movers[n++];
-        s.c = {50 + 9 * cosf(a), 26 + 9 * sinf(a), 18}; s.r = 2.4f; s.col = {0.2f, 0.75f, 0.45f}; s.mat = MAT_GLOSSY;
-        s.vel = v3();
+    for (int i = 0; i < G.nBoxes; i++) grid_insert(G.boxes[i].c, G.boxes[i].h + v3(0.01f), 2, 1u << i);
+    for (int i = 0; i < G.nseg; i++) {
+        v3 a = G.segA[i], b = G.segB[i];
+        v3 mid = (a + b) * 0.5f, h = v3(fabsf(b.x - a.x), fabsf(b.y - a.y), fabsf(b.z - a.z)) * 0.5f + v3(LATTICE_R + 0.01f);
+        grid_insert(mid, h, 3 + (i >> 5), 1u << (i & 31));
     }
-    // a drifter that crosses the cube along a diagonal and wraps through the corners
-    {
-        float s0 = ph(6.0, 2 * CELL);  // (1, 0.5, -1) * 2L is a whole number of cubes
-        SphereObj &s = G.movers[n++];
-        s.c = wrap(v3(4 + s0, 58 + s0 * 0.5f, 30 - s0)); s.r = 3.0f; s.col = {0.8f, 0.2f, 0.9f}; s.mat = MAT_GLOSSY;
-        s.vel = v3();
-    }
-    G.nMovers = n;
 }
 
 // ---------------- ray casting (mirror of the shader) ----------------
-static bool sphere_t(v3 ro, v3 rd, v3 c, float r, float &t) {
+static float ray_sphere(v3 ro, v3 rd, v3 c, float r) {
     v3 oc = ro - c;
     float b = dot(oc, rd), cc = dot(oc, oc) - r * r, h = b * b - cc;
-    if (h < 0) return false;
-    t = -b - sqrtf(h);
-    return true;
+    if (h < 0) return -1;
+    return -b - sqrtf(h);
+}
+static float ray_box(v3 ro, v3 rd, v3 c, v3 hs, v3 &n) {
+    v3 t1, t2;
+    for (int a = 0; a < 3; a++) {
+        float inv = fabsf(rd[a]) > 1e-9f ? 1.0f / rd[a] : 1e9f;
+        float o = ro[a] - c[a];
+        float k = fabsf(inv) * hs[a];
+        t1[a] = -inv * o - k;
+        t2[a] = -inv * o + k;
+    }
+    float tn = maxf(maxf(t1.x, t1.y), t1.z), tf = minf(minf(t2.x, t2.y), t2.z);
+    if (tn > tf || tf < 0) return -1;
+    int ax = (t1.x >= t1.y && t1.x >= t1.z) ? 0 : (t1.y >= t1.z ? 1 : 2);
+    n = v3();
+    n[ax] = rd[ax] > 0 ? -1.0f : 1.0f;
+    return tn;
+}
+static float ray_capsule(v3 ro, v3 rd, v3 pa, v3 pb, float r, v3 &n) {
+    v3 ba = pb - pa, oa = ro - pa;
+    float baba = dot(ba, ba), bard = dot(ba, rd), baoa = dot(ba, oa), rdoa = dot(rd, oa), oaoa = dot(oa, oa);
+    float a = baba - bard * bard, b = baba * rdoa - baoa * bard, c = baba * oaoa - baoa * baoa - r * r * baba;
+    float h = b * b - a * c;
+    if (h < 0) return -1;
+    float t = (-b - sqrtf(h)) / a;
+    float y = baoa + t * bard;
+    if (y > 0 && y < baba) { n = (oa + rd * t - ba * (y / baba)) / r; return t; }
+    v3 oc = y <= 0 ? oa : ro - pb;
+    b = dot(rd, oc);
+    c = dot(oc, oc) - r * r;
+    h = b * b - c;
+    if (h > 0) { t = -b - sqrtf(h); n = (oc + rd * t) / r; return t; }
+    return -1;
 }
 
-static void test_sphere(v3 ro, v3 rd, v3 c, float r, float tmin, float &best, v3 &n, bool &found, int id, int &who) {
-    v3 alt(c.x < r ? CELL : (c.x > CELL - r ? -CELL : 0), c.y < r ? CELL : (c.y > CELL - r ? -CELL : 0),
-           c.z < r ? CELL : (c.z > CELL - r ? -CELL : 0));
-    int mask = (alt.x != 0) | ((alt.y != 0) << 1) | ((alt.z != 0) << 2);
-    for (int k = 0; k < 8; k++) {
-        if (k & ~mask) continue;
-        v3 cc = c + v3((k & 1) ? alt.x : 0, (k & 2) ? alt.y : 0, (k & 4) ? alt.z : 0);
-        float t;
-        if (sphere_t(ro, rd, cc, r, t) && t > tmin && t < best) {
-            best = t;
-            n = norm(ro + rd * t - cc);
-            found = true;
-            who = id;
-        }
-    }
+static inline v3 image_off(v3 usc, v3 objc) {
+    v3 k = usc - lat_u(objc);
+    return lat_p(v3(floorf(k.x + 0.5f), floorf(k.y + 0.5f), floorf(k.z + 0.5f)));
 }
 
-static bool trace_cell(v3 ro, v3 rd, float tmax, int ignore, bool players, float &tOut, v3 &nOut, int &who) {
-    float best = tmax;
-    bool found = false;
-    who = -1;
-    const float tmin = 1e-4f;
-    for (int i = 0; i < G.nStatic; i++) test_sphere(ro, rd, G.statics[i].c, G.statics[i].r, tmin, best, nOut, found, -1, who);
-    for (int i = 0; i < G.nMovers; i++) test_sphere(ro, rd, G.movers[i].c, G.movers[i].r, tmin, best, nOut, found, -1, who);
-    if (players)
-        for (int i = 0; i < G.nPl; i++) {
-            const Player &p = G.pl[i];
-            if (!p.active || !p.alive || i == ignore) continue;
-            test_sphere(ro, rd, p.pos, PLAYER_R, tmin, best, nOut, found, i, who);
-        }
-    for (int i = 0; i < G.nBoxes; i++) {
-        const BoxObj &b = G.boxes[i];
-        v3 t1, t2;
-        for (int a = 0; a < 3; a++) {
-            float inv = fabsf(rd[a]) > 1e-9f ? 1.0f / rd[a] : 1e9f;
-            float o = ro[a] - b.c[a];
-            float k = fabsf(inv) * b.h[a];
-            t1[a] = -inv * o - k;
-            t2[a] = -inv * o + k;
-        }
-        float tn = maxf(maxf(t1.x, t1.y), t1.z), tf = minf(minf(t2.x, t2.y), t2.z);
-        if (tn <= tf && tf > 0 && tn > tmin && tn < best) {
-            best = tn;
-            found = true;
-            who = -1;
-            int ax = (t1.x >= t1.y && t1.x >= t1.z) ? 0 : (t1.y >= t1.z ? 1 : 2);
-            nOut = v3();
-            nOut[ax] = rd[ax] > 0 ? -1.0f : 1.0f;
-        }
-    }
-    for (int ax = 0; ax < 3; ax++) {
-        int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
-        for (int k = 0; k < 4; k++) {
-            float cu = (k & 1) ? CELL : 0, cv = (k & 2) ? CELL : 0;
-            float ou = ro[a1] - cu, ov = ro[a2] - cv, du = rd[a1], dv = rd[a2];
-            float A = du * du + dv * dv;
-            if (A < 1e-12f) continue;
-            float B = ou * du + ov * dv, C = ou * ou + ov * ov - LATTICE_R * LATTICE_R;
-            float h = B * B - A * C;
-            if (h < 0) continue;
-            float t = (-B - sqrtf(h)) / A;
-            if (t > tmin && t < best) {
-                best = t;
-                found = true;
-                who = -1;
-                nOut = v3();
-                nOut[a1] = ou + du * t;
-                nOut[a2] = ov + dv * t;
-                nOut = norm(nOut);
-            }
-        }
-    }
-    tOut = best;
-    return found;
-}
-
-// Rail rule: when the ray reaches a face of the cube it is re-cast from the matching point on the
-// opposite face with the same direction, all within this call. It stops on a player, on solid
-// geometry, or once it has travelled the visible tiling range (a guaranteed miss: nothing beyond it
-// is drawn, so nothing there could have been aimed at).
+// Rail rule: the ray continues through the room's faces into the neighbouring copies (re-entering
+// through the opposite face with the same direction), all within this call. It stops on a player, on
+// solid geometry, or once it has travelled the visible tiling range: nothing beyond it is drawn, so
+// nothing there could have been aimed at. crossings = how many rooms away the hit copy was.
 RayHit game_raycast(v3 o, v3 d, float maxDist, int ignore, bool players) {
     RayHit r = {};
     r.player = -1;
     d = norm(d);
     o = wrap(o);
-    float total = 0;
-    for (int i = 0; i < 256; i++) {
-        float te = 1e9f;
-        for (int a = 0; a < 3; a++) {
-            if (d[a] > 1e-7f) te = minf(te, (CELL - o[a]) / d[a]);
-            else if (d[a] < -1e-7f) te = minf(te, -o[a] / d[a]);
-        }
-        te = maxf(te, 0.0f);
-        float tl = minf(te, maxDist - total);
-        float t;
-        v3 n;
-        int who;
-        if (trace_cell(o, d, tl, ignore, players, t, n, who)) {
-            r.hit = true;
-            r.dist = total + t;
-            r.pos = o + d * t;
-            r.n = n;
-            r.player = who;
-            r.crossings = i;
-            return r;
-        }
-        total += te;
-        if (total >= maxDist) break;
-        o = wrap(o + d * te);
-        for (int a = 0; a < 3; a++) {
-            if (d[a] > 0 && o[a] > CELL - 1e-3f) o[a] = 0;
-            if (d[a] < 0 && o[a] < 1e-3f) o[a] = CELL;
-        }
-        r.crossings = i + 1;
+    v3 uo = lat_u(o), ud = lat_u(d);
+    int cell[3], stp[3];
+    float tMax[3], tDelta[3];
+    for (int a = 0; a < 3; a++) {
+        cell[a] = (int)floorf(uo[a] * GN);
+        stp[a] = ud[a] > 0 ? 1 : (ud[a] < 0 ? -1 : 0);
+        if (stp[a] == 0) { tMax[a] = tDelta[a] = 1e30f; continue; }
+        float bnd = (float)(cell[a] + (stp[a] > 0 ? 1 : 0)) / GN;
+        tMax[a] = (bnd - uo[a]) / ud[a];
+        tDelta[a] = fabsf(1.0f / (GN * ud[a]));
     }
-    r.hit = false;
+    float best = 1e30f;
+    v3 bestN, bestOff;
+    int who = -1;
+    for (int it = 0; it < 2000; it++) {
+        float tExit = minf(minf(tMax[0], tMax[1]), tMax[2]);
+        float tLim = minf(tExit, maxDist);
+        const uint32_t *m = G.grid[((cell[2] & (GN - 1)) * GN + (cell[1] & (GN - 1))) * GN + (cell[0] & (GN - 1))];
+        v3 usc((cell[0] + 0.5f) / GN, (cell[1] + 0.5f) / GN, (cell[2] + 0.5f) / GN);
+        for (int w = 0; w < 2; w++)
+            for (uint32_t bits = m[w]; bits; bits &= bits - 1) {
+                int i = w * 32 + __builtin_ctz(bits);
+                const SphRef &s = G.sph[i];
+                if (s.player >= 0 && (!players || s.player == ignore)) continue;
+                v3 off = image_off(usc, s.c);
+                float t = ray_sphere(o, d, s.c + off, s.hitR);
+                if (t > 1e-4f && t < best && t <= tLim + 1e-3f) {
+                    best = t; who = s.player; bestOff = off;
+                    bestN = norm(o + d * t - s.c - off);
+                }
+            }
+        for (uint32_t bits = m[2]; bits; bits &= bits - 1) {
+            int i = __builtin_ctz(bits);
+            v3 off = image_off(usc, G.boxes[i].c), n;
+            float t = ray_box(o, d, G.boxes[i].c + off, G.boxes[i].h, n);
+            if (t > 1e-4f && t < best && t <= tLim + 1e-3f) { best = t; who = -1; bestN = n; bestOff = off; }
+        }
+        for (int w = 0; w < 5; w++)
+            for (uint32_t bits = m[3 + w]; bits; bits &= bits - 1) {
+                int i = w * 32 + __builtin_ctz(bits);
+                v3 mid = (G.segA[i] + G.segB[i]) * 0.5f;
+                v3 off = image_off(usc, mid), n;
+                float t = ray_capsule(o, d, G.segA[i] + off, G.segB[i] + off, LATTICE_R, n);
+                if (t > 1e-4f && t < best && t <= tLim + 1e-3f) { best = t; who = -1; bestN = n; bestOff = off; }
+            }
+        if (best < 1e29f) break;
+        if (tExit >= maxDist) break;
+        int ax = (tMax[0] < tMax[1] && tMax[0] < tMax[2]) ? 0 : (tMax[1] < tMax[2] ? 1 : 2);
+        cell[ax] += stp[ax];
+        tMax[ax] += tDelta[ax];
+    }
+    if (best < 1e29f) {
+        r.hit = true;
+        r.dist = best;
+        r.pos = wrap(o + d * best);
+        r.n = bestN;
+        r.player = who;
+        v3 k = lat_u(bestOff);
+        r.crossings = (int)(fabsf(roundf(k.x)) + fabsf(roundf(k.y)) + fabsf(roundf(k.z)));
+        return r;
+    }
     r.dist = maxDist;
-    r.pos = o;
+    r.pos = wrap(o + d * maxDist);
     return r;
 }
 
 // ---------------- collision ----------------
-// Pushes a sphere at p out of all solid geometry. Returns accumulated push normal (zero if no contact).
+static v3 seg_closest(v3 a, v3 b, v3 p) {
+    v3 ab = b - a;
+    float t = clampf(dot(p - a, ab) / maxf(dot(ab, ab), 1e-9f), 0, 1);
+    return a + ab * t;
+}
+
+// Pushes a sphere at p out of all solid geometry (every image of it).
 static v3 resolve(v3 &p, float R, v3 &vel) {
     v3 pushTotal;
     for (int iter = 0; iter < 3; iter++) {
         bool any = false;
-        auto push = [&](v3 n, float depth, v3 objVel) {
+        auto push = [&](v3 n, float depth) {
             p += n * depth;
-            float vn = dot(vel - objVel, n);
+            float vn = dot(vel, n);
             if (vn < 0) vel -= n * (vn * 1.3f);
             pushTotal += n;
             any = true;
@@ -252,7 +210,7 @@ static v3 resolve(v3 &p, float R, v3 &vel) {
             const SphereObj &s = i < G.nStatic ? G.statics[i] : G.movers[i - G.nStatic];
             v3 d = nearest_delta(s.c, p);
             float l = len(d), m = s.r + R;
-            if (l < m) push(l > 1e-5f ? d / l : v3(0, 1, 0), m - l, s.vel);
+            if (l < m) push(l > 1e-5f ? d / l : v3(0, 1, 0), m - l);
         }
         for (int i = 0; i < G.nBoxes; i++) {
             const BoxObj &b = G.boxes[i];
@@ -261,30 +219,26 @@ static v3 resolve(v3 &p, float R, v3 &vel) {
             v3 diff = d - q;
             float l = len(diff);
             if (l > 1e-5f) {
-                if (l < R) push(diff / l, R - l, v3());
+                if (l < R) push(diff / l, R - l);
             } else {
-                // centre inside the box: leave through the nearest face
                 int ax = 0;
-                float best = 1e9f;
+                float bestPen = 1e9f;
                 for (int a = 0; a < 3; a++) {
                     float pen = b.h[a] - fabsf(d[a]);
-                    if (pen < best) { best = pen; ax = a; }
+                    if (pen < bestPen) { bestPen = pen; ax = a; }
                 }
                 v3 n;
                 n[ax] = d[ax] >= 0 ? 1.0f : -1.0f;
-                push(n, best + R, v3());
+                push(n, bestPen + R);
             }
         }
-        for (int ax = 0; ax < 3; ax++) {
-            int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
-            float du = p[a1] - CELL * floorf(p[a1] / CELL + 0.5f);
-            float dv = p[a2] - CELL * floorf(p[a2] / CELL + 0.5f);
-            float l = sqrtf(du * du + dv * dv), m = R + LATTICE_R;
-            if (l < m) {
-                v3 n;
-                n[a1] = du; n[a2] = dv;
-                push(l > 1e-5f ? n / l : v3(1, 0, 0), m - l, v3());
-            }
+        for (int i = 0; i < G.nseg; i++) {
+            v3 mid = (G.segA[i] + G.segB[i]) * 0.5f;
+            v3 d = nearest_delta(mid, p);
+            v3 c = seg_closest(G.segA[i] - mid, G.segB[i] - mid, d);
+            v3 diff = d - c;
+            float l = len(diff), m = R + LATTICE_R;
+            if (l < m) push(l > 1e-5f ? diff / l : v3(1, 0, 0), m - l);
         }
         p = wrap(p);
         if (!any) break;
@@ -304,10 +258,10 @@ static float clearance(v3 p) {
         v3 q(maxf(fabsf(d.x) - b.h.x, 0), maxf(fabsf(d.y) - b.h.y, 0), maxf(fabsf(d.z) - b.h.z, 0));
         best = minf(best, len(q));
     }
-    for (int ax = 0; ax < 3; ax++) {
-        int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
-        float du = p[a1] - CELL * floorf(p[a1] / CELL + 0.5f), dv = p[a2] - CELL * floorf(p[a2] / CELL + 0.5f);
-        best = minf(best, sqrtf(du * du + dv * dv) - LATTICE_R);
+    for (int i = 0; i < G.nseg; i++) {
+        v3 mid = (G.segA[i] + G.segB[i]) * 0.5f;
+        v3 d = nearest_delta(mid, p);
+        best = minf(best, len(d - seg_closest(G.segA[i] - mid, G.segB[i] - mid, d)) - LATTICE_R);
     }
     return best;
 }
@@ -318,7 +272,7 @@ void game_spawn(int i) {
     v3 bestPos(32, 50, 32);
     float bestScore = -1e9f;
     for (int tries = 0; tries < 60; tries++) {
-        v3 c(G.rng.range(0, CELL), G.rng.range(0, CELL), G.rng.range(0, CELL));
+        v3 c = wrap(lat_p(v3(G.rng.f(), G.rng.f(), G.rng.f())));
         if (clearance(c) < PLAYER_R + 3.0f) continue;
         float md = 1e9f;
         for (int j = 0; j < G.nPl; j++)
@@ -348,13 +302,13 @@ static void setup_bot(int i, float skill) {
     p.skill = clampf(skill + G.rng.range(-0.15f, 0.15f), 0.05f, 1.0f);
 }
 
-void game_init(int bots, float skill, bool withLocalPlayer) {
+void game_init(int bots, float skill, bool withLocalPlayer, int map) {
     memset(&G, 0, sizeof(G));
     G.rng = Rng(0x5eed1234u);
     G.trailsOn = true;
     G.defaultBots = bots;
-    build_map();
-    update_movers(0);
+    map_build(map);
+    map_update_movers(0);
     int humans = withLocalPlayer ? 1 : 0;
     if (bots > MAXP - humans) bots = MAXP - humans;
     G.nPl = bots + humans;
@@ -368,6 +322,18 @@ void game_init(int bots, float skill, bool withLocalPlayer) {
         } else setup_bot(i, skill);
         game_spawn(i);
     }
+    game_build_spatial();
+}
+
+void game_set_map(int map) {
+    map_build(map);
+    map_update_movers(G.time);
+    for (int i = 0; i < MAXT; i++) G.trails[i].length = 0;
+    for (int i = 0; i < MAXF; i++) G.flashes[i].life = 0;
+    if (!G.isClient)
+        for (int i = 0; i < G.nPl; i++)
+            if (G.pl[i].active) game_spawn(i);
+    game_build_spatial();
 }
 
 int game_take_slot(const char *name) {
@@ -450,7 +416,7 @@ void game_shot_visual(const ShotEvent &e, bool trail) {
     }
     v3 end = wrap(e.origin + e.dir * e.length);
     if (e.victim < 0) {
-        if (e.length < MAX_DIST - 5) add_flash(end, 0.9f, p.col, 0.35f);
+        if (e.length < G.maxDist - 5) add_flash(end, 0.9f, p.col, 0.35f);
         return;
     }
     const Player &v = G.pl[e.victim];
@@ -487,9 +453,12 @@ static void fire(int i) {
             G.pl[j].alive = G.pl[j].alive && G.histAlive[vt % HIST][j];
         }
     }
-    RayHit h = game_raycast(p.pos, d, MAX_DIST, i, true);
-    if (rewind)
+    game_build_spatial();
+    RayHit h = game_raycast(p.pos, d, G.maxDist, i, true);
+    if (rewind) {
         for (int j = 0; j < G.nPl; j++) { G.pl[j].pos = saved[j]; G.pl[j].alive = savedAlive[j]; }
+        game_build_spatial();
+    }
 
     ShotEvent e;
     e.id = ++G.nextEvent;
@@ -542,10 +511,10 @@ static bool find_visible_image(int i, int j, v3 &off) {
     for (int z = -1; z <= 1; z++)
         for (int y = -1; y <= 1; y++)
             for (int x = -1; x <= 1; x++) {
-                v3 k(x * CELL, y * CELL, z * CELL);
+                v3 k = lat_p(v3((float)x, (float)y, (float)z));
                 v3 d = nd + k;
                 float l = len(d);
-                if (l > MAX_DIST * 0.35f || l >= best) continue;
+                if (l > G.maxDist * 0.35f || l >= best) continue;
                 RayHit h = game_raycast(b.pos, d, l + 2, i, true);
                 if (h.player == j) { best = l; off = k; ok = true; }
             }
@@ -630,7 +599,8 @@ void player_cmd(int i, const PlayerCmd &c) {
             // predicted: draw our own trail at once; the server decides what it hit
             p.reload = RAIL_COOLDOWN;
             v3 d = qfwd(p.rot);
-            RayHit h = game_raycast(p.pos, d, MAX_DIST, i, false);
+            game_build_spatial();
+            RayHit h = game_raycast(p.pos, d, G.maxDist, i, false);
             ShotEvent e = {};
             e.shooter = (int8_t)i;
             e.victim = -1;
@@ -668,7 +638,8 @@ PlayerCmd make_cmd(const Input &in, quat &rot, float dt, float sens, uint32_t se
 
 void game_update(float dt) {
     G.time += dt;
-    update_movers(G.time);
+    map_update_movers(G.time);
+    game_build_spatial();
     for (int i = 0; i < MAXF; i++)
         if (G.flashes[i].life > 0) {
             G.flashes[i].age += dt;
@@ -691,11 +662,14 @@ void game_update(float dt) {
     if (G.matchOver > 0) {
         G.matchOver -= dt;
         if (G.matchOver <= 0) {
+            if (G.rotateMaps) game_set_map(G.map + 1);
             for (int i = 0; i < G.nPl; i++) {
                 G.pl[i].frags = G.pl[i].deaths = 0;
                 if (G.pl[i].active) game_spawn(i);
             }
-            add_kill_msg("New match!");
+            char nm[64];
+            snprintf(nm, sizeof(nm), "New match on %s", map_name(G.map));
+            add_kill_msg(nm);
         }
     }
 

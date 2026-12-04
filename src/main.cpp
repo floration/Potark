@@ -41,47 +41,6 @@ static void pack_font() {
 
 static void set4(float *d, v3 v, float w) { d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = w; }
 
-// Sub-cell occupancy masks for the shader's wrapped grid walk.
-static void grid_insert(v3 lo, v3 hi, int word, uint32_t bit) {
-    const float cs = CELL / GN;
-    int a0[3], a1[3];
-    for (int a = 0; a < 3; a++) {
-        a0[a] = (int)floorf(lo[a] / cs);
-        a1[a] = (int)floorf(hi[a] / cs);
-        if (a1[a] - a0[a] >= GN) a1[a] = a0[a] + GN - 1;
-    }
-    for (int z = a0[2]; z <= a1[2]; z++)
-        for (int y = a0[1]; y <= a1[1]; y++)
-            for (int x = a0[0]; x <= a1[0]; x++) {
-                int idx = (((z & (GN - 1)) * GN) + (y & (GN - 1))) * GN + (x & (GN - 1));
-                S.grid[idx][word] |= bit;
-            }
-}
-
-static void build_grid(int ns) {
-    memset(S.grid, 0, sizeof(S.grid));
-    for (int i = 0; i < ns; i++) {
-        v3 c(S.spheres[i][0], S.spheres[i][1], S.spheres[i][2]);
-        float r = S.spheres[i][3] + 0.01f;
-        grid_insert(c - v3(r), c + v3(r), i >> 5, 1u << (i & 31));
-    }
-    for (int i = 0; i < S.counts[1]; i++) {
-        v3 c(S.boxes[i * 2][0], S.boxes[i * 2][1], S.boxes[i * 2][2]);
-        v3 h(S.boxes[i * 2 + 1][0] + 0.01f, S.boxes[i * 2 + 1][1] + 0.01f, S.boxes[i * 2 + 1][2] + 0.01f);
-        grid_insert(c - h, c + h, 2, 1u << i);
-    }
-    // lattice beams lie on the cube edges: the sub-cells at index 0 or GN-1 on both other axes
-    for (int z = 0; z < GN; z++)
-        for (int y = 0; y < GN; y++)
-            for (int x = 0; x < GN; x++) {
-                int e[3] = {x == 0 || x == GN - 1, y == 0 || y == GN - 1, z == 0 || z == GN - 1};
-                uint32_t bits = 0;
-                for (int ax = 0; ax < 3; ax++)
-                    if (e[(ax + 1) % 3] && e[(ax + 2) % 3]) bits |= 1u << ax;
-                S.grid[(z * GN + y) * GN + x][3] = bits;
-            }
-}
-
 struct View {
     v3 pos;
     quat rot;
@@ -92,45 +51,34 @@ static void build_scene(const View &view, int rw, int rh, int ow, int oh, int qu
     const v3 sun = norm(v3(0.45f, 0.75f, 0.35f));
     float tx = tanf(view.fovX * 0.5f);
     float ty = tx * (float)oh / (float)ow;
-    set4(S.cam_pos, view.pos, CELL);
+    set4(S.cam_pos, view.pos, LAT.scale);
     set4(S.cam_right, qright(view.rot), tx);
     set4(S.cam_up, qup(view.rot), ty);
     set4(S.cam_fwd, qfwd(view.rot), (float)fmod(G.time, 3600.0));
-    set4(S.sun, sun, MAX_DIST);
+    set4(S.sun, sun, G.maxDist);
     S.res[0] = (float)rw; S.res[1] = (float)rh; S.res[2] = (float)ow; S.res[3] = (float)oh;
     S.misc[0] = LATTICE_R;
-    S.misc[1] = 1.0f / MAX_DIST;
+    S.misc[1] = 1.0f / G.maxDist;
     S.misc[2] = quality >= 1 ? 1.0f : 0.0f;
     S.misc[3] = zoom;
 
-    int ns = 0;
+    // spheres and the occupancy grid come from the game's spatial index (same order, same masks)
+    game_build_spatial();
+    int ns = G.nsph;
     S.hud[3] = -1;
-    auto addS = [&](v3 c, float r, v3 col, int mat, v3 ext, float extw) {
-        if (ns >= MAXS) return;
-        set4(S.spheres[ns], c, r);
-        set4(S.smat[ns], col, (float)mat);
-        set4(S.sext[ns], ext, extw);
-        ns++;
-    };
-    for (int i = 0; i < G.nStatic; i++) {
-        const SphereObj &s = G.statics[i];
-        addS(s.c, s.r, s.col, s.mat, v3(), s.r);
-    }
-    for (int i = 0; i < G.nMovers; i++) {
-        const SphereObj &s = G.movers[i];
-        addS(s.c, s.r, s.col, s.mat, v3(), s.r);
-    }
-    for (int i = 0; i < G.nPl; i++) {
-        const Player &p = G.pl[i];
-        if (!p.active || !p.alive) continue;
-        if (i == G.me) S.hud[3] = ns;
-        // ships: bounding radius for the grid, orientation quaternion in ext, spawn glow in the
-        // fractional part of the material id
-        if (ns >= MAXS) break;
-        set4(S.spheres[ns], p.pos, PLAYER_R + 0.15f);
-        set4(S.smat[ns], p.col, (float)MAT_PLAYER + 0.49f * clampf(p.spawnGlow, 0, 1));
-        S.sext[ns][0] = p.rot.x; S.sext[ns][1] = p.rot.y; S.sext[ns][2] = p.rot.z; S.sext[ns][3] = p.rot.w;
-        ns++;
+    for (int i = 0; i < ns; i++) {
+        const SphRef &s = G.sph[i];
+        set4(S.spheres[i], s.c, s.r);
+        if (s.player >= 0) {
+            // ships: orientation quaternion in ext, spawn glow in the fractional part of the material id
+            const Player &p = G.pl[s.player];
+            if (s.player == G.me) S.hud[3] = i;
+            set4(S.smat[i], p.col, (float)MAT_PLAYER + 0.49f * clampf(p.spawnGlow, 0, 1));
+            S.sext[i][0] = p.rot.x; S.sext[i][1] = p.rot.y; S.sext[i][2] = p.rot.z; S.sext[i][3] = p.rot.w;
+        } else {
+            set4(S.smat[i], s.col, (float)s.mat);
+            set4(S.sext[i], v3(), s.r);
+        }
     }
     S.counts[0] = ns;
     for (int i = 0; i < G.nBoxes; i++) {
@@ -163,7 +111,18 @@ static void build_scene(const View &view, int rw, int rh, int ow, int oh, int qu
         nf++;
     }
     S.counts[3] = nf;
-    build_grid(ns);
+    for (int i = 0; i < 3; i++) {
+        set4(S.lat[i], LAT.b[i], i == 0 ? LAT.scale : 0.0f);
+        set4(S.latinv[i], LAT.inv[i], 0);
+    }
+    for (int i = 0; i < G.nseg; i++) {
+        set4(S.segs[i * 2], G.segA[i], LATTICE_R);
+        set4(S.segs[i * 2 + 1], G.segB[i], 0);
+    }
+    for (int i = 0; i < GN * GN * GN; i++) {
+        memcpy(S.grid[i * 2], G.grid[i], 16);
+        memcpy(S.grid[i * 2 + 1], G.grid[i] + 4, 16);
+    }
 }
 
 static void usage() {
@@ -213,6 +172,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-shot") && more) shot = argv[++i];
         else if (!strcmp(a, "-frames") && more) frames = atoi(argv[++i]);
         else if (!strcmp(a, "-local")) startLocal = true;
+        else if (!strcmp(a, "-map") && more) g_set.map = atoi(argv[++i]) % map_count();
         else if (!strcmp(a, "-menu")) shotMenu = true;
         else if (!strcmp(a, "-connect") && more) connectTo = argv[++i];
         else if (!strcmp(a, "-name") && more) snprintf(g_set.name, sizeof(g_set.name), "%s", argv[++i]);
@@ -247,14 +207,14 @@ int main(int argc, char **argv) {
 
     auto start_attract = [&]() {
         if (connected) { client_stop(); connected = false; }
-        game_init(6, 0.6f, false);
+        game_init(6, 0.6f, false, g_set.map);
         mode = MODE_ATTRACT;
         menu_show(SCR_MAIN);
         plat_capture(false);
     };
     auto start_local = [&]() {
         if (connected) { client_stop(); connected = false; }
-        game_init(g_set.bots, g_set.skill, true);
+        game_init(g_set.bots, g_set.skill, true, g_set.map);
         mode = MODE_LOCAL;
         menu_show(SCR_NONE);
         menu_set_status("");
@@ -284,7 +244,7 @@ int main(int argc, char **argv) {
 
     if (connectTo) start_online(connectTo);
     else if (startLocal) start_local();
-    else if (smoke > 0 || (shot && !shotMenu)) { game_init(g_set.bots, g_set.skill, false); mode = MODE_ATTRACT; }
+    else if (smoke > 0 || (shot && !shotMenu)) { game_init(g_set.bots, g_set.skill, false, g_set.map); mode = MODE_ATTRACT; }
     else start_attract();
 
     double last = plat_time(), startT = last, fpsLast = last;
@@ -320,6 +280,7 @@ int main(int argc, char **argv) {
             if (a == MA_PLAY_LOCAL) start_local();
             if (a == MA_CONNECT) start_online(g_set.server);
             if (a == MA_MAIN_MENU) start_attract();
+            if (a == MA_MAP_CHANGED && mode == MODE_ATTRACT) game_set_map(g_set.map);
             if (a == MA_RESUME) { menu_show(SCR_NONE); plat_capture(true); }
         } else if (mode != MODE_ATTRACT && in.pressed[K_ESC]) {
             menu_show(SCR_PAUSE);
@@ -388,9 +349,10 @@ int main(int argc, char **argv) {
         }
         if (spectate && chase >= 0 && chase < G.nPl && G.pl[chase].active) {
             const Player &f = G.pl[chase];
-            view.pos = wrap(f.pos - qfwd(f.rot) * 3.2f + qup(f.rot) * 1.1f + qright(f.rot) * 1.6f);
+            float back = follow >= 0 ? 9.0f : 3.2f;
+            view.pos = wrap(f.pos - qfwd(f.rot) * back + qup(f.rot) * (back * 0.35f) + qright(f.rot) * 1.6f);
             view.rot = qlook(nearest_delta(view.pos, f.pos), qup(f.rot));
-            view.fovX = 80 * PI / 180;
+            view.fovX = (follow >= 0 ? 100 : 80) * PI / 180;
         } else if (spectate) view = specView;
         else {
             view.pos = mode == MODE_ONLINE && me.alive ? wrap(me.pos + me.vel * client_pending_dt()) : me.pos;
@@ -466,10 +428,14 @@ int main(int argc, char **argv) {
                 hud_center(r0 + k + 1, buf, order[k] == G.me);
             }
         }
+        if (!menuOpen && (spectate || helpT > 6)) {
+            snprintf(buf, sizeof(buf), "%s  -  %s", map_name(G.map), map_shape(G.map));
+            hud_center(1, buf, true);
+        }
         if (helpT > 0 && hudOn) {
             const char *help[] = {"WASD MOVE   SPACE/CTRL UP/DOWN   Q/E ROLL   SHIFT BOOST",
                                   "LMB FIRE   RMB ZOOM   TAB SCORES   ESC MENU   F2 QUALITY   F3 TRAILS",
-                                  "THE CUBE WRAPS: SHOOT THE COPIES, THE RAIL FOLLOWS THROUGH THE WALLS"};
+                                  "THE ROOM WRAPS: SHOOT THE COPIES, THE RAIL FOLLOWS THROUGH THE WALLS"};
             for (int i = 0; i < 3; i++) hud_center(s_rows - 9 + i, help[i], i == 2);
         }
 

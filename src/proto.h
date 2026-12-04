@@ -6,9 +6,9 @@
 //          (every unacknowledged command is resent until the server acks it, so loss only adds delay)
 //   BYE
 // server -> client
-//   WELCOME slot u8, tick u32
+//   WELCOME slot u8, tick u32, map u8
 //   FULL
-//   SNAP   tick u32, ackSeq u32, matchOver f32, winner[16], n u8, n x player, m u8, m x shot event
+//   SNAP   tick u32, map u8, ackSeq u32, matchOver f32, winner[16], n u8, n x player, m u8, m x shot event
 //   INFO   n u8, n x {id u8, bot u8, name[16], color 3xf32}
 //
 // The server simulates at 60 Hz, sends snapshots at 30 Hz and resolves rails with lag compensation:
@@ -16,7 +16,7 @@
 #pragma once
 #include <stdint.h>
 
-static const uint32_t PROTO_MAGIC = 0x314B5450;  // "PTK1"
+static const uint32_t PROTO_MAGIC = 0x324B5450;  // "PTK2" (adds the map id)
 static const uint16_t DEFAULT_PORT = 27600;
 static const int TICK_HZ = 60;
 static const int SNAP_EVERY = 2;      // ticks per snapshot

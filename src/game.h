@@ -3,11 +3,10 @@
 #include "pmath.h"
 #include "gpu_scene.h"
 #include "input.h"
+#include "lattice.h"
 
-static const float CELL = 64.0f;          // edge of the play cube
-static const float VIEW_TILES = 10.0f;    // visual tiling radius in cubes
-static const float MAX_DIST = CELL * VIEW_TILES;  // render distance and rail range
-static const float LATTICE_R = 0.7f;      // radius of the beams on the cube edges
+static const float VIEW_TILES = 10.0f;    // visual tiling radius, in rooms
+static const float LATTICE_R = 0.7f;      // radius of the beams on the room edges
 static const float PLAYER_R = 1.3f;
 static const float RAIL_COOLDOWN = 1.1f;
 static const int MAXP = 12;
@@ -93,14 +92,31 @@ struct RayHit {
     bool hit;
     float dist;
     int player;     // -1 if geometry / nothing
-    v3 pos;         // hit point in cell coordinates
+    v3 pos;         // hit point (inside the room)
     v3 n;
     int crossings;
 };
 
+// Everything sphere-shaped that rays can hit this frame, in the order the shader receives it.
+struct SphRef {
+    v3 c;
+    float r;        // bounding radius (render)
+    float hitR;     // gameplay radius
+    v3 col;
+    int mat;
+    int player;     // player slot, or -1
+};
+
 struct Game {
     double time;
-    SphereObj statics[24];
+    int map;
+    float maxDist;                  // render distance and rail range
+    v3 segA[MAXSEG], segB[MAXSEG];  // room-edge beams
+    int nseg;
+    SphRef sph[MAXS];
+    int nsph;
+    uint32_t grid[GN * GN * GN][8]; // per sub-cell: sphere mask (2 words), box mask, beam mask (5 words)
+    SphereObj statics[32];
     int nStatic;
     SphereObj movers[32];
     int nMovers;
@@ -125,11 +141,14 @@ struct Game {
     ShotEvent events[MAXEV];
     uint32_t nextEvent;
     int defaultBots;
+    bool rotateMaps;     // server: next map after every match
 };
 
 extern Game G;
 
-void game_init(int bots, float skill, bool withLocalPlayer);
+void game_init(int bots, float skill, bool withLocalPlayer, int map = 0);
+void game_build_spatial();   // refresh the sphere list and occupancy grid (after anything moves)
+void game_set_map(int map);  // switch map, keep players (they respawn)
 void game_update(float dt);
 void player_cmd(int i, const PlayerCmd &c);           // apply one human command (move, boost, fire)
 PlayerCmd make_cmd(const Input &in, quat &rot, float dt, float sens, uint32_t seq);  // local mouse/keys -> cmd
@@ -139,8 +158,13 @@ void game_shot_visual(const ShotEvent &e, bool trail);  // trail, flash, kill fe
 int game_take_slot(const char *name);                  // server: give a bot slot to a joining human
 void game_release_slot(int i);                         // server: hand the slot back to a bot
 RayHit game_raycast(v3 o, v3 d, float maxDist, int ignorePlayer, bool hitPlayers);
-v3 wrap(v3 p);
-v3 nearest_delta(v3 from, v3 to);   // minimal-image vector from -> to
+
+// maps.cpp
+int map_count();
+const char *map_name(int i);
+const char *map_shape(int i);
+void map_build(int i);
+void map_update_movers(double t);
 
 // audio events (audio.cpp)
 enum Sfx { SFX_RAIL, SFX_KILL, SFX_DIE, SFX_BOOST, SFX_SPAWN, SFX_HIT_GEOM };

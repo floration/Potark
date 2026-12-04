@@ -81,8 +81,10 @@ void client_stop() {
 static void read_snapshot(PacketR &r) {
     s_snapsRx++;
     uint32_t tick = r.get<uint32_t>();
+    uint8_t map = r.get<uint8_t>();
     uint32_t ack = r.get<uint32_t>();
     float matchOver = r.get<float>();
+    if (!r.bad && map != G.map) game_set_map(map);
     char win[17] = {};
     r.bytes(win, 16);
     uint8_t n = r.get<uint8_t>();
@@ -216,7 +218,9 @@ static void receive() {
         if (type == MSG_WELCOME) {
             uint8_t slot = r.get<uint8_t>();
             uint32_t tick = r.get<uint32_t>();
+            uint8_t map = r.get<uint8_t>();
             if (r.bad || slot >= MAXP) continue;
+            if (map != G.map) game_set_map(map);
             if (s_state != CL_PLAYING) {
                 G.me = slot;
                 G.isClient = true;

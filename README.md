@@ -14,6 +14,25 @@ No libraries except Vulkan and what the OS ships: Win32/winmm/Winsock on Windows
 sockets on Linux (Xlib, Vulkan and ALSA are loaded with `dlopen`, so no -dev packages are needed).
 The math, font, audio synth and networking are all in this repo.
 
+## Maps
+
+The room can be any shape whose copies fill space: the play space is space modulo a lattice and the room is
+the lattice's Voronoi cell, so the shape follows from the lattice (`src/lattice.cpp` computes the faces and
+edges and draws the edges as beams). Seven maps, one per shape (`src/maps.cpp`):
+
+| map | room |
+|---|---|
+| Cube | 64 cube |
+| Colossus | 96 cube |
+| Hall | 112 x 48 x 64 box with an endless runway |
+| Hive | hexagonal prism (honeycomb of copies) |
+| Garnet | rhombic dodecahedron (FCC lattice) |
+| Spire | elongated dodecahedron (stretched FCC) |
+| Kelvin | truncated octahedron (BCC lattice) |
+
+Pick one on the main menu for local play. The dedicated server rotates maps after every match
+(`-map N` picks the first, `-norotate` stays on it).
+
 ## Rails and wrapping
 
 A rail is hitscan. When it reaches a face of the cube, it is re-cast from the matching point on the
