@@ -46,14 +46,15 @@ void settings_save() {
     fclose(f);
 }
 
-static MenuScreen s_scr = SCR_NONE, s_settingsBack = SCR_MAIN;
+static MenuScreen s_scr = SCR_NONE, s_settingsBack = SCR_MAIN, s_onlineBack = SCR_MAIN;
 static int s_sel;
 static int s_focus = -1;   // focused text field on the online screen
 static char s_status[64];
 static float s_blink;
 
 void menu_show(MenuScreen s) {
-    if (s == SCR_SETTINGS && s_scr != SCR_SETTINGS) s_settingsBack = s_scr == SCR_NONE ? SCR_MAIN : s_scr;
+    if (s == SCR_SETTINGS && s_scr != SCR_SETTINGS && s_scr != SCR_ONLINE) s_settingsBack = s_scr == SCR_NONE ? SCR_MAIN : s_scr;
+    if (s == SCR_ONLINE && s_scr != SCR_ONLINE) s_onlineBack = s_scr == SCR_NONE ? SCR_MAIN : s_scr;
     s_scr = s;
     s_sel = 0;
     s_focus = s == SCR_ONLINE ? 0 : -1;
@@ -134,7 +135,7 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         for (int i = 0; i < 4; i++) { snprintf(it[i].label, sizeof(it[0].label), "%s", labels[i]); it[i].row = top + 13 + i * 2; }
         int h = list(it, 4, in, mcol, mrow);
         if (h == 0) act = MA_PLAY_LOCAL;
-        if (h == 1) menu_show(SCR_ONLINE);
+        if (h == 1 && g_set.server[0]) act = MA_CONNECT;   // straight to the configured server
         if (h == 2) menu_show(SCR_SETTINGS);
         if (h == 3) act = MA_QUIT;
         if (s_status[0]) hud_center(top + 22, s_status, true);
@@ -150,7 +151,7 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         if (h == 3) act = MA_QUIT;
         if (!online) hud_center(top + 20, "(THE MATCH IS PAUSED)");
     } else if (s_scr == SCR_ONLINE) {
-        hud_center(top + 1, "PLAY ONLINE", true);
+        hud_center(top + 1, "SERVER AND NAME", true);
         bool caret = fmodf(s_blink, 1.0f) < 0.5f;
         snprintf(it[0].label, sizeof(it[0].label), "SERVER  %s%s", g_set.server, s_focus == 0 && caret ? "_" : " ");
         snprintf(it[1].label, sizeof(it[0].label), "NAME    %s%s", g_set.name, s_focus == 1 && caret ? "_" : " ");
@@ -168,7 +169,7 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         if (s_focus == 0) edit_field(g_set.server, sizeof(g_set.server), in);
         if (s_focus == 1) edit_field(g_set.name, sizeof(g_set.name), in);
         if (h == 2 && g_set.server[0]) { settings_save(); act = MA_CONNECT; }
-        if (h == 3 || in.pressed[K_ESC]) menu_show(SCR_MAIN);
+        if (h == 3 || in.pressed[K_ESC]) { settings_save(); menu_show(s_onlineBack); }
         hud_center(top + 16, "HOST OR HOST:PORT (DEFAULT PORT 27600)");
         if (s_status[0]) hud_center(top + 18, s_status, true);
     } else if (s_scr == SCR_SETTINGS) {
@@ -183,8 +184,9 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         snprintf(it[n++].label, sizeof(it[0].label), "RAIL TRAILS     %s", g_set.trails ? "ON" : "OFF");
         snprintf(it[n++].label, sizeof(it[0].label), "VOLUME          %d%%", (int)(g_set.volume * 100 + 0.5f));
         snprintf(it[n++].label, sizeof(it[0].label), "FULLSCREEN      %s", g_set.fullscreen ? "ON" : "OFF");
+        snprintf(it[n++].label, sizeof(it[0].label), "SERVER          %s", g_set.server);
         snprintf(it[n++].label, sizeof(it[0].label), "BACK");
-        for (int i = 0; i < n; i++) it[i].row = top + 4 + i * 2;
+        for (int i = 0; i < n; i++) it[i].row = top + 3 + i * 2;
         bool left = false;
         int h = list(it, n, in, mcol, mrow, &left);
         int dir = 0;
@@ -193,7 +195,8 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         if (in.pressed[K_LEFT] || in.pressed[K_A]) { h = s_sel; dir = -1; }
         if (in.pressed[K_RIGHT] || in.pressed[K_D]) { h = s_sel; dir = 1; }
         if (in.wheel != 0 && h < 0 && s_sel < n - 1) { h = s_sel; dir = in.wheel > 0 ? 1 : -1; }
-        bool changed = dir != 0 && h >= 0 && h < n - 1;
+        if (h == 8 && (in.pressed[K_MOUSE1] || in.pressed[K_ENTER])) { menu_show(SCR_ONLINE); return act; }
+        bool changed = dir != 0 && h >= 0 && h < n - 2;
         if (changed) {
             switch (h) {
             case 0: g_set.fov = fminf(fmaxf(g_set.fov + 5 * dir, 60), 150); break;
@@ -204,13 +207,14 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
             case 5: g_set.trails = !g_set.trails; break;
             case 6: g_set.volume = fminf(fmaxf(g_set.volume + 0.1f * dir, 0.0f), 1.0f); break;
             case 7: g_set.fullscreen = !g_set.fullscreen; plat_toggle_fullscreen(); break;
+            case 8: break;
             }
             settings_save();
         }
         if (h == n - 1 || in.pressed[K_ESC]) { settings_save(); menu_show(s_settingsBack); }
         snprintf(b, sizeof(b), "CLICK THE LEFT OR RIGHT HALF, OR USE LEFT/RIGHT, TO CHANGE A VALUE");
-        hud_center(top + 4 + n * 2 + 1, b);
-        hud_center(top + 4 + n * 2 + 2, "BOT SETTINGS APPLY TO THE NEXT LOCAL MATCH");
+        hud_center(top + 3 + n * 2, b);
+        hud_center(top + 4 + n * 2, "BOT SETTINGS APPLY TO THE NEXT LOCAL MATCH");
     }
     return act;
 }
