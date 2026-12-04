@@ -11,6 +11,7 @@
 
 static GpuScene S;
 static int g_dbg;  // shader profiling flags (-dbg N)
+static int g_nearImgs;
 static int s_cols, s_rows;
 
 static void hud_clear() { memset(S.text, ' ', sizeof(S.text)); }
@@ -122,6 +123,39 @@ static void build_scene(const View &view, int rw, int rh, int ow, int oh, int qu
     for (int i = 0; i < GN * GN * GN; i++) {
         memcpy(S.grid[i * 2], G.grid[i], 16);
         memcpy(S.grid[i * 2 + 1], G.grid[i] + 4, 16);
+    }
+    // room copies in view (frustum test on each copy's bounding sphere), nearest first
+    int ni = 0;
+    v3 F = qfwd(view.rot), Rt = qright(view.rot), Up = qup(view.rot);
+    float R = LAT.roomR, kx = sqrtf(1 + tx * tx), ky = sqrtf(1 + ty * ty);
+    for (int i = 0; i < LAT.nImg; i++) {
+        v3 v = LAT.img[i] - view.pos;
+        float z = dot(v, F);
+        if (z < -R) continue;
+        if (fabsf(dot(v, Rt)) > z * tx + R * kx) continue;
+        if (fabsf(dot(v, Up)) > z * ty + R * ky) continue;
+        if (len(v) > G.maxDist + R) continue;
+        set4(S.imgs[ni++], LAT.img[i], 0);
+    }
+    // copies whose room reaches the camera go first: they are drawn with clipped geometry
+    g_nearImgs = 0;
+    for (int i = 0; i < ni; i++) {
+        v3 o(S.imgs[i][0], S.imgs[i][1], S.imgs[i][2]);
+        if (len(o - view.pos) < LAT.roomR + 2.0f) {
+            float t[4];
+            memcpy(t, S.imgs[i], 16);
+            memcpy(S.imgs[i], S.imgs[g_nearImgs], 16);
+            memcpy(S.imgs[g_nearImgs], t, 16);
+            g_nearImgs++;
+        }
+    }
+    S.vis[0] = ni;
+    S.vis[1] = G.nsph;
+    S.vis[2] = G.nBoxes;
+    S.vis[3] = LAT.nUEdge;
+    for (int i = 0; i < LAT.nUEdge; i++) {
+        set4(S.edges[i * 2], LAT.ua[i], 0);
+        set4(S.edges[i * 2 + 1], LAT.ub[i], 0);
     }
 }
 
@@ -462,8 +496,8 @@ int main(int argc, char **argv) {
         }
 
         bool doShot = shot && totalFrames >= frames;
-        // far copies: half resolution on high/ultra, quarter on low/medium
-        vkr_frame(&S, sizeof(S), sc, g_set.quality >= 2 ? 2 : 4, doShot ? shot : NULL);
+        int draw[5] = {S.vis[0], S.vis[1], S.vis[2], S.vis[3], g_nearImgs};
+        vkr_frame(&S, sizeof(S), sc, draw, doShot ? shot : NULL);
         // don't hog the GPU while in the background
         if (!offscreen && !g_plat.focused) plat_sleep_ms(25);
         totalFrames++;

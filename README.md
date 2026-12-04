@@ -8,7 +8,8 @@ cube seen through its own walls.
 
 Style: classic Bryce 3D renders, with chrome and glossy spheres, checkerboard decks, veined marble,
 floating terrain rocks with grass and snow, and a gradient sky with soft cumulus and haze. It is all
-drawn by one full-screen Vulkan ray tracer.
+drawn by a Vulkan ray tracer: primary visibility is rasterized as exact ray-traced impostors (one instance per
+object per room copy in view), and shadows and mirror reflections walk a wrapped occupancy grid.
 
 No libraries except Vulkan and what the OS ships: Win32/winmm/Winsock on Windows; Xlib, ALSA and BSD
 sockets on Linux (Xlib, Vulkan and ALSA are loaded with `dlopen`, so no -dev packages are needed).
@@ -113,7 +114,8 @@ is a systemd unit for a Linux box.
 |---|---|
 | `src/platform_win32.cpp`, `src/platform_x11.cpp` | window, raw mouse, keys, timing, audio output |
 | `src/vkr.cpp` | Vulkan setup, one full-screen pass, blit to the swapchain, BMP screenshots |
-| `shaders/scene.frag` | the ray tracer: wrapped grid walk, materials, sky, trails, HUD text |
+| `shaders/vis.vert`, `shaders/vis.frag` | visibility pass: every room copy in view drawn as instanced, exactly ray-traced impostors with depth testing |
+| `shaders/scene.frag`, `shaders/common.glsl` | shading pass: rebuilds the visible hit, Bryce materials, sky, fog; shadows and mirror reflections walk the wrapped grid; trails, HUD text |
 | `src/game.cpp` | map, moving spheres, wrapped ray casts, collision, rails, bots |
 | `src/main.cpp` | main loop, camera, HUD layout, scene upload and occupancy grid |
 | `src/server.cpp`, `src/client.cpp`, `src/net.cpp`, `src/proto.h` | networking |

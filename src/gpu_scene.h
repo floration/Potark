@@ -31,6 +31,9 @@ struct GpuScene {
     uint8_t text[TEXT_CHARS];
     float lat[3][4];      // basis vectors; w of lat[0] = room scale
     float latinv[3][4];   // rows of the inverse basis
+    int32_t vis[4];       // visible room copies, spheres, boxes, beams
     float segs[MAXSEG * 2][4];        // room-edge beams: a.xyz radius, b.xyz
     uint32_t grid[GN * GN * GN * 2][4];  // per sub-cell: (sph lo, sph hi, boxes, beams0) (beams1..4)
+    float imgs[MAXIMG][4];   // offsets of the room copies in view, nearest first
+    float edges[MAXEDGE * 2][4];  // room edges distinct modulo the lattice (raster beams)
 };

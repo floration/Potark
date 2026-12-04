@@ -1,5 +1,6 @@
 #include "lattice.h"
 #include <string.h>
+#include <stdlib.h>
 
 Lattice LAT;
 
@@ -106,4 +107,42 @@ void lat_set(v3 b0, v3 b1, v3 b2) {
         }
     LAT.inradius = 1e9f;
     for (int i = 0; i < LAT.faces; i++) LAT.inradius = minf(LAT.inradius, sqrtf(LAT.facetD[i] * 2.0f) * 0.5f);
+}
+
+// Room edges are shared by neighbouring copies (a cube edge by four cubes). Keep one edge of each
+// class under lattice translation, so the raster pass draws every physical beam once.
+static void unique_edges() {
+    LAT.nUEdge = 0;
+    for (int e = 0; e < LAT.nEdges; e++) {
+        v3 m = (LAT.ea[e] + LAT.eb[e]) * 0.5f, d = norm(LAT.eb[e] - LAT.ea[e]);
+        bool dup = false;
+        for (int k = 0; k < LAT.nUEdge && !dup; k++) {
+            v3 mk = (LAT.ua[k] + LAT.ub[k]) * 0.5f, dk = norm(LAT.ub[k] - LAT.ua[k]);
+            if (fabsf(dot(d, dk)) < 0.999f) continue;
+            v3 du = lat_u(m - mk);
+            v3 fr(du.x - roundf(du.x), du.y - roundf(du.y), du.z - roundf(du.z));
+            if (len2(lat_p(fr)) < 1e-3f) dup = true;
+        }
+        if (!dup) { LAT.ua[LAT.nUEdge] = LAT.ea[e]; LAT.ub[LAT.nUEdge] = LAT.eb[e]; LAT.nUEdge++; }
+    }
+}
+
+void lat_build_images(float range) {
+    unique_edges();
+    LAT.roomR = 0;
+    for (int e = 0; e < LAT.nEdges; e++) LAT.roomR = maxf(LAT.roomR, maxf(len(LAT.ea[e]), len(LAT.eb[e])));
+    float rr = range + LAT.roomR;
+    int lim[3];
+    for (int i = 0; i < 3; i++) lim[i] = (int)ceilf(rr * len(LAT.inv[i])) + 1;
+    LAT.nImg = 0;
+    for (int z = -lim[2]; z <= lim[2]; z++)
+        for (int y = -lim[1]; y <= lim[1]; y++)
+            for (int x = -lim[0]; x <= lim[0]; x++) {
+                v3 o = lat_p(v3((float)x, (float)y, (float)z));
+                if (len(o) <= rr && LAT.nImg < MAXIMG) LAT.img[LAT.nImg++] = o;
+            }
+    qsort(LAT.img, LAT.nImg, sizeof(v3), [](const void *a, const void *b) {
+        float la = len2(*(const v3 *)a), lb = len2(*(const v3 *)b);
+        return la < lb ? -1 : (la > lb ? 1 : 0);
+    });
 }

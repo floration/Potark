@@ -11,6 +11,18 @@ static const uint32_t SPV_VERT[] =
 static const uint32_t SPV_FRAG[] =
 #include "scene.frag.inc"
     ;
+static const uint32_t SPV_VIS_VERT[] =
+#include "vis.vert.inc"
+    ;
+static const uint32_t SPV_VIS_FRAG[] =
+#include "vis.frag.inc"
+    ;
+static const uint32_t SPV_VISN_VERT[] =
+#include "visnear.vert.inc"
+    ;
+static const uint32_t SPV_VISN_FRAG[] =
+#include "visnear.frag.inc"
+    ;
 
 #define VK_GLOBAL(F) F(vkCreateInstance) F(vkEnumerateInstanceExtensionProperties) F(vkEnumerateInstanceLayerProperties)
 #define VK_INSTANCE(F) \
@@ -66,10 +78,11 @@ static VkPresentModeKHR s_present;
 static bool s_vsync;
 
 static VkRenderPass s_rp, s_rpFar;
-static VkPipeline s_pipe, s_pipeFar;
+static VkPipeline s_pipe, s_pipeFar, s_pipeNear;
 static VkSampler s_samp;
-static const VkFormat FAR_FMT = VK_FORMAT_R16G16B16A16_SFLOAT;
-static int s_farDiv = 2, s_curFarDiv = 2;
+static const VkFormat FAR_FMT = VK_FORMAT_R32G32_UINT;   // visibility buffer: hit distance, object image
+static const VkFormat DEPTH_FMT = VK_FORMAT_D32_SFLOAT;
+static int s_draw[5];   // visible room copies, spheres, boxes, beams, near copies (drawn first)
 static VkPipelineLayout s_layout;
 static VkDescriptorSetLayout s_dsl;
 static VkDescriptorPool s_dpool;
@@ -94,6 +107,9 @@ struct Frame {
     VkImageView farView;
     VkFramebuffer farFb;
     uint32_t farW, farH;
+    VkImage depth;
+    VkDeviceMemory depthMem;
+    VkImageView depthView;
 };
 static Frame s_fr[FRAMES];
 static uint32_t s_frame;
@@ -180,10 +196,14 @@ static void destroy_offscreen(Frame &f) {
     if (f.far) vkDestroyImage(s_dev, f.far, NULL);
     if (f.farMem) vkFreeMemory(s_dev, f.farMem, NULL);
     f.farFb = 0; f.farView = 0; f.far = 0; f.farMem = 0;
+    if (f.depthView) vkDestroyImageView(s_dev, f.depthView, NULL);
+    if (f.depth) vkDestroyImage(s_dev, f.depth, NULL);
+    if (f.depthMem) vkFreeMemory(s_dev, f.depthMem, NULL);
+    f.depth = 0; f.depthMem = 0; f.depthView = 0;
 }
 
 static bool make_target(VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkRenderPass rp, VkImage *img,
-                        VkDeviceMemory *mem, VkImageView *view, VkFramebuffer *fb) {
+                        VkDeviceMemory *mem, VkImageView *view, VkFramebuffer *fb, VkImageView depth = 0) {
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = fmt;
@@ -205,12 +225,14 @@ static bool make_target(VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags 
     vi.image = *img;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vi.subresourceRange = {(VkImageAspectFlags)(fmt == DEPTH_FMT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
     CHECK(vkCreateImageView(s_dev, &vi, NULL, view));
+    if (!rp) return true;
+    VkImageView atts[2] = {*view, depth};
     VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fi.renderPass = rp;
-    fi.attachmentCount = 1;
-    fi.pAttachments = view;
+    fi.attachmentCount = depth ? 2 : 1;
+    fi.pAttachments = atts;
     fi.width = w;
     fi.height = h;
     fi.layers = 1;
@@ -232,10 +254,14 @@ static bool create_offscreen(Frame &f, float scale) {
         return false;
     f.offW = w;
     f.offH = h;
-    f.farW = (w + s_farDiv - 1) / s_farDiv;
-    f.farH = (h + s_farDiv - 1) / s_farDiv;
+    f.farW = w;
+    f.farH = h;
+    VkFramebuffer dummy;
+    if (!make_target(DEPTH_FMT, w, h, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0, &f.depth, &f.depthMem, &f.depthView,
+                     &dummy))
+        return false;
     if (!make_target(FAR_FMT, f.farW, f.farH, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, s_rpFar,
-                     &f.far, &f.farMem, &f.farView, &f.farFb))
+                     &f.far, &f.farMem, &f.farView, &f.farFb, f.depthView))
         return false;
     VkDescriptorImageInfo di = {s_samp, f.farView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w2 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -365,24 +391,31 @@ bool vkr_init(bool validate, bool vsync) {
         VkAttachmentDescription fa = {};
         fa.format = FAR_FMT;
         fa.samples = VK_SAMPLE_COUNT_1_BIT;
-        fa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        fa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         fa.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         fa.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         fa.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         fa.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         fa.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkAttachmentDescription fatt[2] = {fa, fa};
+        fatt[1].format = DEPTH_FMT;
+        fatt[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        fatt[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         VkAttachmentReference fref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference dref = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription fsub = {};
         fsub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         fsub.colorAttachmentCount = 1;
         fsub.pColorAttachments = &fref;
+        fsub.pDepthStencilAttachment = &dref;
         VkSubpassDependency fd[2] = {};
         fd[0].srcSubpass = VK_SUBPASS_EXTERNAL;
         fd[0].dstSubpass = 0;
-        fd[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        fd[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        fd[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        fd[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        fd[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        fd[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        fd[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        fd[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
         fd[1].srcSubpass = 0;
         fd[1].dstSubpass = VK_SUBPASS_EXTERNAL;
         fd[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -390,16 +423,16 @@ bool vkr_init(bool validate, bool vsync) {
         fd[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         fd[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         VkRenderPassCreateInfo fri = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        fri.attachmentCount = 1;
-        fri.pAttachments = &fa;
+        fri.attachmentCount = 2;
+        fri.pAttachments = fatt;
         fri.subpassCount = 1;
         fri.pSubpasses = &fsub;
         fri.dependencyCount = 2;
         fri.pDependencies = fd;
         CHECK(vkCreateRenderPass(s_dev, &fri, NULL, &s_rpFar));
         VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        si.magFilter = VK_FILTER_LINEAR;
-        si.minFilter = VK_FILTER_LINEAR;
+        si.magFilter = VK_FILTER_NEAREST;
+        si.minFilter = VK_FILTER_NEAREST;
         si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         CHECK(vkCreateSampler(s_dev, &si, NULL, &s_samp));
     }
@@ -446,7 +479,7 @@ bool vkr_init(bool validate, bool vsync) {
     b[0].binding = 0;
     b[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     b[0].descriptorCount = 1;
-    b[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    b[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     b[1] = b[0];
     b[1].binding = 1;
     b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -460,7 +493,7 @@ bool vkr_init(bool validate, bool vsync) {
     VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &s_dsl;
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pcr;
     CHECK(vkCreatePipelineLayout(s_dev, &pli, NULL, &s_layout));
@@ -516,8 +549,28 @@ bool vkr_init(bool validate, bool vsync) {
     gpi.layout = s_layout;
     gpi.renderPass = s_rp;
     CHECK(vkCreateGraphicsPipelines(s_dev, 0, 1, &gpi, NULL, &s_pipe));
+    // visibility raster pipeline: instanced impostors with depth test
+    VkShaderModule vvs = make_module(SPV_VIS_VERT, sizeof(SPV_VIS_VERT)), vfs = make_module(SPV_VIS_FRAG, sizeof(SPV_VIS_FRAG));
+    VkPipelineShaderStageCreateInfo vst[2] = {st[0], st[1]};
+    vst[0].module = vvs;
+    vst[1].module = vfs;
+    VkPipelineDepthStencilStateCreateInfo dss = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    dss.depthTestEnable = VK_TRUE;
+    dss.depthWriteEnable = VK_TRUE;
+    dss.depthCompareOp = VK_COMPARE_OP_LESS;
+    gpi.pStages = vst;
+    gpi.pDepthStencilState = &dss;
     gpi.renderPass = s_rpFar;
     CHECK(vkCreateGraphicsPipelines(s_dev, 0, 1, &gpi, NULL, &s_pipeFar));
+    vkDestroyShaderModule(s_dev, vvs, NULL);
+    vkDestroyShaderModule(s_dev, vfs, NULL);
+    vvs = make_module(SPV_VISN_VERT, sizeof(SPV_VISN_VERT));
+    vfs = make_module(SPV_VISN_FRAG, sizeof(SPV_VISN_FRAG));
+    vst[0].module = vvs;
+    vst[1].module = vfs;
+    CHECK(vkCreateGraphicsPipelines(s_dev, 0, 1, &gpi, NULL, &s_pipeNear));
+    vkDestroyShaderModule(s_dev, vvs, NULL);
+    vkDestroyShaderModule(s_dev, vfs, NULL);
     vkDestroyShaderModule(s_dev, vs, NULL);
     vkDestroyShaderModule(s_dev, fs, NULL);
 
@@ -610,11 +663,10 @@ static void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
     fclose(f);
 }
 
-bool vkr_frame(const void *ubo, size_t size, float scale, int farDiv, const char *shotPath) {
-    s_farDiv = farDiv < 1 ? 1 : farDiv;
+bool vkr_frame(const void *ubo, size_t size, float scale, const int draw[5], const char *shotPath) {
+    for (int i = 0; i < 5; i++) s_draw[i] = draw[i];
     if (g_plat.width == 0 || g_plat.height == 0) { plat_sleep_ms(10); return false; }
-    if (!s_swap || g_plat.resized || scale != s_curScale || s_farDiv != s_curFarDiv) {
-        s_curFarDiv = s_farDiv;
+    if (!s_swap || g_plat.resized || scale != s_curScale) {
         if (!rebuild(scale)) { plat_sleep_ms(10); return false; }
     }
     Frame &f = s_fr[s_frame];
@@ -642,16 +694,31 @@ bool vkr_frame(const void *ubo, size_t size, float scale, int farDiv, const char
         fbi.renderPass = s_rpFar;
         fbi.framebuffer = f.farFb;
         fbi.renderArea.extent = {f.farW, f.farH};
+        VkClearValue clr[2];
+        clr[0].color.uint32[0] = clr[0].color.uint32[1] = clr[0].color.uint32[2] = clr[0].color.uint32[3] = 0xFFFFFFFFu;
+        clr[1].depthStencil = {1.0f, 0};
+        fbi.clearValueCount = 2;
+        fbi.pClearValues = clr;
         vkCmdBeginRenderPass(c, &fbi, VK_SUBPASS_CONTENTS_INLINE);
         VkViewport fv = {0, 0, (float)f.farW, (float)f.farH, 0, 1};
         VkRect2D fs = {{0, 0}, {f.farW, f.farH}};
         vkCmdSetViewport(c, 0, 1, &fv);
         vkCmdSetScissor(c, 0, 1, &fs);
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pipeFar);
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &f.ds, 0, NULL);
-        int mode = 1;
-        vkCmdPushConstants(c, s_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &mode);
-        vkCmdDraw(c, 3, 1, 0, 0);
+        // copies next to the camera first (clipped real geometry), then the rest (impostors with
+        // conservative depth, mostly rejected by the early depth test)
+        for (int pass = 0; pass < 2; pass++) {
+            int i0 = pass == 0 ? 0 : s_draw[4], i1 = pass == 0 ? s_draw[4] : s_draw[0];
+            if (i1 <= i0) continue;
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pass == 0 ? s_pipeNear : s_pipeFar);
+            for (int kind = 0; kind < 3; kind++) {
+                int n = s_draw[1 + kind];
+                if (n <= 0) continue;
+                int pcv[4] = {kind, n, 0, 0};
+                vkCmdPushConstants(c, s_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pcv);
+                vkCmdDraw(c, (pass == 0 || kind != 0) ? 36 : 6, (uint32_t)(n * (i1 - i0)), 0, (uint32_t)(n * i0));
+            }
+        }
         vkCmdEndRenderPass(c);
     }
     VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -665,8 +732,6 @@ bool vkr_frame(const void *ubo, size_t size, float scale, int farDiv, const char
     vkCmdSetScissor(c, 0, 1, &sc);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pipe);
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &f.ds, 0, NULL);
-    int mode0 = 0;
-    vkCmdPushConstants(c, s_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &mode0);
     vkCmdDraw(c, 3, 1, 0, 0);
     vkCmdEndRenderPass(c);
 
@@ -736,6 +801,7 @@ void vkr_shutdown() {
     vkDestroyCommandPool(s_dev, s_cpool, NULL);
     vkDestroyPipeline(s_dev, s_pipe, NULL);
     vkDestroyPipeline(s_dev, s_pipeFar, NULL);
+    vkDestroyPipeline(s_dev, s_pipeNear, NULL);
     vkDestroySampler(s_dev, s_samp, NULL);
     vkDestroyRenderPass(s_dev, s_rpFar, NULL);
     vkDestroyPipelineLayout(s_dev, s_layout, NULL);

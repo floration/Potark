@@ -1,98 +1,16 @@
 #version 450
-// Potark scene renderer: one full-screen ray tracer.
-// The play room is periodic (space modulo a lattice): a ray that leaves through a face re-enters through the opposite
-// face with the same direction, which draws the endless lattice of cube copies (exactly how shots travel).
-// Style target: classic Bryce 3D renders: chrome and glossy spheres, checker floors, procedural
-// rock/marble, gradient skies with haze.
+#extension GL_GOOGLE_include_directive : require
+// Potark shading pass. Primary visibility comes from the raster pass (vis.vert / vis.frag), which draws
+// every room copy in view as exact ray-traced impostors and stores, per pixel, the hit distance and
+// which object image was hit. This pass rebuilds that hit, then shades it Bryce-style; shadows and
+// mirror reflections are traced through the periodic grid (rays leave a face and re-enter the opposite
+// one, exactly how rails travel).
 
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 outColor;
-layout(push_constant) uniform PC { int mode; } pc;   // 0: main pass, 1: far layer
-layout(binding = 2) uniform sampler2D farTex;
-#define FAR_SPLIT 2.5
+layout(binding = 2) uniform usampler2D visTex;
 
-#define MAXS 64
-#define MAXB 24
-#define MAXT 16
-#define MAXF 16
-#define TEXTU4 600
-#define MAXSEG 160
-#define GN 8
-
-layout(std140, binding = 0) uniform Scene {
-    vec4 cam_pos;    // xyz camera (cell coords), w = L
-    vec4 cam_right;  // xyz, w = tan(half fov x)
-    vec4 cam_up;     // xyz, w = tan(half fov y)
-    vec4 cam_fwd;    // xyz, w = time
-    vec4 sun;        // xyz direction to sun, w = max view distance
-    vec4 res;        // render w, h, output w, output h
-    ivec4 counts;    // spheres, boxes, trails, flashes
-    ivec4 hud;       // text cols, rows, glyph pixel scale, own sphere index (-1 none)
-    vec4 hudcol;     // reload fraction, red flash, hit marker, dead overlay
-    vec4 misc;       // x lattice radius, y fog density, z quality (0 low,1 high), w zoom
-    vec4 spheres[MAXS]; // center, radius
-    vec4 smat[MAXS];    // rgb, material
-    vec4 sext[MAXS];    // facing dir (players), w extra
-    vec4 boxes[MAXB * 2];
-    vec4 bmat[MAXB];
-    vec4 trails[MAXT * 2]; // start (camera relative, unwrapped) + alpha, end + width
-    vec4 tcol[MAXT];
-    vec4 flashes[MAXF];    // pos (cell), radius
-    vec4 fcol[MAXF];       // rgb, intensity
-    uvec4 font[32];
-    uvec4 text[TEXTU4];
-    vec4 lat[3];       // lattice basis vectors; lat[0].w = room scale
-    vec4 latinv[3];    // rows of the inverse basis
-} S;
-layout(std430, binding = 1) readonly buffer SceneB {
-    vec4 cam_pos;    // xyz camera (cell coords), w = L
-    vec4 cam_right;  // xyz, w = tan(half fov x)
-    vec4 cam_up;     // xyz, w = tan(half fov y)
-    vec4 cam_fwd;    // xyz, w = time
-    vec4 sun;        // xyz direction to sun, w = max view distance
-    vec4 res;        // render w, h, output w, output h
-    ivec4 counts;    // spheres, boxes, trails, flashes
-    ivec4 hud;       // text cols, rows, glyph pixel scale, own sphere index (-1 none)
-    vec4 hudcol;     // reload fraction, red flash, hit marker, dead overlay
-    vec4 misc;       // x lattice radius, y fog density, z quality (0 low,1 high), w zoom
-    vec4 spheres[MAXS]; // center, radius
-    vec4 smat[MAXS];    // rgb, material
-    vec4 sext[MAXS];    // facing dir (players), w extra
-    vec4 boxes[MAXB * 2];
-    vec4 bmat[MAXB];
-    vec4 trails[MAXT * 2]; // start (camera relative, unwrapped) + alpha, end + width
-    vec4 tcol[MAXT];
-    vec4 flashes[MAXF];    // pos (cell), radius
-    vec4 fcol[MAXF];       // rgb, intensity
-    uvec4 font[32];
-    uvec4 text[TEXTU4];
-    vec4 lat[3];       // lattice basis vectors; lat[0].w = room scale
-    vec4 latinv[3];    // rows of the inverse basis
-    vec4 segs[MAXSEG * 2]; // room-edge beams: a, b
-    uvec4 grid[GN * GN * GN * 2];  // per sub-cell: (sph lo, sph hi, boxes, beams 0) (beams 1..4)
-} B;
-
-#define MAT_CHROME 0
-#define MAT_GLOSSY 1
-#define MAT_CHECKER 2
-#define MAT_ROCK 3
-#define MAT_EMISSIVE 4
-#define MAT_MARBLE 5
-#define MAT_PLAYER 6
-#define MAT_GOLD 7
-#define MAT_LATTICE 8
-
-float L;
-float gSteps = 0.0, gTests = 0.0, gSph = 0.0, gSeg = 0.0, gBox = 0.0;   // profiling counters (dbg 32)
-
-struct Hit {
-    float t;      // distance within the current cell segment
-    vec3 n;
-    int mat;
-    vec3 col;
-    vec4 ext;
-    vec3 center;  // object centre (for players / rocks)
-};
+#include "common.glsl"
 
 // ---------------- noise ----------------
 float hash13(vec3 p) {
@@ -139,101 +57,6 @@ vec3 skyColor(vec3 rd, bool withSun) {
     return c;
 }
 
-// ---------------- primitives ----------------
-float iSphere(vec3 ro, vec3 rd, vec3 c, float r) {
-    vec3 oc = ro - c;
-    float b = dot(oc, rd);
-    float cc = dot(oc, oc) - r * r;
-    float h = b * b - cc;
-    if (h < 0.0) return -1.0;
-    return -b - sqrt(h);
-}
-float iBox(vec3 ro, vec3 rd, vec3 c, vec3 hs, out vec3 n) {
-    vec3 m = 1.0 / rd;
-    vec3 o = ro - c;
-    vec3 k = abs(m) * hs;
-    vec3 t1 = -m * o - k, t2 = -m * o + k;
-    float tn = max(max(t1.x, t1.y), t1.z), tf = min(min(t2.x, t2.y), t2.z);
-    if (tn > tf || tf < 0.0) return -1.0;
-    n = -sign(rd) * step(t1.yzx, t1.xyz) * step(t1.zxy, t1.xyz);
-    return tn;
-}
-// infinite cylinder parallel to an axis; o2/d2 are the ray in the perpendicular plane
-float iCyl2(vec2 o2, vec2 d2, float r) {
-    float a = dot(d2, d2);
-    if (a < 1e-9) return -1.0;
-    float b = dot(o2, d2), c = dot(o2, o2) - r * r;
-    float h = b * b - a * c;
-    if (h < 0.0) return -1.0;
-    return (-b - sqrt(h)) / a;
-}
-
-
-// ---------------- player ship ----------------
-// An original little rail-skiff built from analytic parts in the ship's own frame (+X right, +Y up,
-// -Z forward): hull ellipsoid, glass canopy, two chrome engine pods with glowing exhausts, wings, and
-// the rail barrel under the nose. Scaled to sit inside the 1.3-unit hitbox sphere.
-vec3 qrotv(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
-vec3 qinvv(vec4 q, vec3 v) { return qrotv(vec4(-q.xyz, q.w), v); }
-
-float iEllipsoid(vec3 ro, vec3 rd, vec3 c, vec3 r, out vec3 n) {
-    vec3 o = (ro - c) / r, d = rd / r;
-    float a = dot(d, d), b = dot(o, d), cc = dot(o, o) - 1.0;
-    float h = b * b - a * cc;
-    if (h < 0.0) return -1.0;
-    float t = (-b - sqrt(h)) / a;
-    n = normalize((ro + rd * t - c) / (r * r));
-    return t;
-}
-float iCapsule(vec3 ro, vec3 rd, vec3 pa, vec3 pb, float r, out vec3 n) {
-    vec3 ba = pb - pa, oa = ro - pa;
-    float baba = dot(ba, ba), bard = dot(ba, rd), baoa = dot(ba, oa), rdoa = dot(rd, oa), oaoa = dot(oa, oa);
-    float a = baba - bard * bard, b = baba * rdoa - baoa * bard, c = baba * oaoa - baoa * baoa - r * r * baba;
-    float h = b * b - a * c;
-    float t = -1.0;
-    if (h >= 0.0) {
-        t = (-b - sqrt(h)) / a;
-        float y = baoa + t * bard;
-        if (y > 0.0 && y < baba) { n = (oa + t * rd - ba * y / baba) / r; return t; }
-        vec3 oc = y <= 0.0 ? oa : ro - pb;
-        b = dot(rd, oc);
-        c = dot(oc, oc) - r * r;
-        h = b * b - c;
-        if (h > 0.0) { t = -b - sqrt(h); n = (oc + t * rd) / r; return t; }
-    }
-    return -1.0;
-}
-
-#define SHIP_SCALE 0.82
-// returns local hit distance; part ids: 0 hull, 1 canopy, 2 pod, 3 exhaust, 4 wing, 5 barrel, 6 muzzle
-float iShip(vec3 roW, vec3 rdW, vec3 c, vec4 q, out vec3 nW, out float part) {
-    vec3 ro = qinvv(q, roW - c) / SHIP_SCALE, rd = qinvv(q, rdW);
-    float best = 1e30;
-    vec3 bn = vec3(0), n;
-    float t;
-    part = 0.0;
-    t = iEllipsoid(ro, rd, vec3(0), vec3(0.62, 0.45, 1.15), n);
-    if (t > 0.0 && t < best) { best = t; bn = n; part = 0.0; }
-    t = iSphere(ro, rd, vec3(0, 0.26, -0.42), 0.36);
-    if (t > 0.0 && t < best) { best = t; bn = normalize(ro + rd * t - vec3(0, 0.26, -0.42)); part = 1.0; }
-    for (int side = -1; side <= 1; side += 2) {
-        float x = float(side) * 1.02;
-        t = iCapsule(ro, rd, vec3(x, -0.08, 0.62), vec3(x, -0.08, -0.55), 0.27, n);
-        if (t > 0.0 && t < best) { best = t; bn = n; part = n.z > 0.55 ? 3.0 : 2.0; }
-        vec3 wn;
-        t = iBox(ro, rd, vec3(float(side) * 0.62, -0.08, 0.12), vec3(0.4, 0.05, 0.34), wn);
-        if (t > 0.0 && t < best) { best = t; bn = wn; part = 4.0; }
-        // tail fins
-        t = iBox(ro, rd, vec3(float(side) * 1.02, 0.25, 0.42), vec3(0.03, 0.22, 0.16), wn);
-        if (t > 0.0 && t < best) { best = t; bn = wn; part = 4.0; }
-    }
-    t = iCapsule(ro, rd, vec3(0, -0.42, 0.3), vec3(0, -0.42, -1.3), 0.09, n);
-    if (t > 0.0 && t < best) { best = t; bn = n; part = n.z < -0.6 ? 6.0 : 5.0; }
-    if (best >= 1e29) return -1.0;
-    nW = normalize(qrotv(q, bn));
-    return best * SHIP_SCALE;
-}
-
 // ---------------- periodic grid traversal ----------------
 // The play space is R^3 modulo a lattice. Its fundamental cell, in lattice coordinates u = B^-1 x in
 // [0,1)^3, is split into GN^3 sub-cells, each with bitmasks of the objects overlapping it (built on the
@@ -241,9 +64,6 @@ float iShip(vec3 roW, vec3 rdW, vec3 c, vec4 q, out vec3 nW, out float part) {
 // lattice space and looks the masks up modulo GN, so the walk wraps through the room's faces by itself.
 // In each sub-cell the image of an object nearest to that sub-cell is tested, so every copy comes free.
 
-vec3 toU(vec3 p) { return vec3(dot(S.latinv[0].xyz, p), dot(S.latinv[1].xyz, p), dot(S.latinv[2].xyz, p)); }
-vec3 fromU(vec3 u) { return S.lat[0].xyz * u.x + S.lat[1].xyz * u.y + S.lat[2].xyz * u.z; }
-vec3 imageOff(vec3 usc, vec3 c) { return fromU(round(usc - toU(c))); }
 
 bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
     vec3 uo = toU(ro), ud = toU(rd);
@@ -390,7 +210,7 @@ vec3 flashGlow(vec3 ro, vec3 rd, float tmax) {
 
 bool shadowed(vec3 p, vec3 n) {
     Hit h;
-    return traceGrid(p + n * 0.03, S.sun.xyz, L * 0.75, true, h);
+    return traceGrid(p + n * 0.03, S.sun.xyz, L * 0.5, true, h);
 }
 
 // ---------------- materials ----------------
@@ -558,15 +378,55 @@ vec4 hudText(vec2 px) {
 
 // Shades what a ray sees between t0 and t1 (distances from the camera). The ray starts at ro + rd * t0,
 // so nothing nearer than t0 can block it. Returns false (and leaves col alone) when it hits nothing.
-bool shadeRange(vec3 ro, vec3 rd, float t0, float t1, int dbg, out vec3 col, out float dist) {
-    Hit h;
-    vec3 o = ro + rd * t0;
-    col = vec3(0);
-    dist = t1;
-    if (!traceGrid(o, rd, t1 - t0, false, h)) return false;
-    float t = h.t + t0;
-    dist = t;
-    vec3 p = o + rd * h.t;
+// Rebuilds the exact hit for the object image the raster pass recorded at this pixel.
+bool visHit(uvec2 v, vec3 ro, vec3 rd, out Hit h) {
+    if (v.y == 0xFFFFFFFFu) return false;
+    int kind = int(v.y >> 30), obj = int((v.y >> 20) & 1023u), img = int(v.y & 0xFFFFFu);
+    vec3 off = B.imgs[img].xyz;
+    h.t = uintBitsToFloat(v.x);
+    h.ext = vec4(0);
+    if (kind == 0) {
+        vec4 s = B.spheres[obj];
+        vec3 c = s.xyz + off;
+        h.center = c;
+        h.col = B.smat[obj].rgb;
+        h.mat = int(B.smat[obj].w);
+        if (h.mat == MAT_PLAYER) {
+            vec3 sn;
+            float part;
+            float t = iShip(ro, rd, c, B.sext[obj], sn, part);
+            if (t > 0.0) h.t = t;
+            h.n = sn;
+            h.ext = vec4(part, fract(B.smat[obj].w) * 2.0, 0.0, 0.0);
+        } else {
+            h.n = normalize(ro + rd * h.t - c);
+            h.ext = B.sext[obj];
+        }
+    } else if (kind == 1) {
+        vec3 bc = B.boxes[obj * 2].xyz;
+        vec3 c = bc + off, n;
+        iBox(ro, rd, c, B.boxes[obj * 2 + 1].xyz, n);
+        h.n = n;
+        h.mat = int(B.bmat[obj].w);
+        h.col = B.bmat[obj].rgb;
+        h.ext = vec4(bc, 0.0);
+        h.center = c;
+    } else {
+        vec3 a = B.edges[obj * 2].xyz + off, b = B.edges[obj * 2 + 1].xyz + off, n;
+        iCapsule(ro, rd, a, b, S.misc.x, n);
+        h.n = normalize(n);
+        h.mat = MAT_LATTICE;
+        h.col = vec3(0.95, 0.78, 0.42);
+        h.center = (a + b) * 0.5;
+    }
+    return true;
+}
+
+// Shades a primary hit at distance h.t.
+vec3 shadeHit(Hit h, vec3 ro, vec3 rd, int dbg) {
+    vec3 col;
+    float t = h.t;
+    vec3 p = ro + rd * t;
     Surf s = material(h, p, rd);
     float lod = smoothstep(L * 1.0, L * 3.0, t);
     s.spec *= 1.0 - lod;
@@ -576,12 +436,12 @@ bool shadeRange(vec3 ro, vec3 rd, float t0, float t1, int dbg, out vec3 col, out
         s.albedo = mix(s.albedo, s.albedo * (s.diffuse + s.refl * 1.2) + avg * s.refl * 0.3, lod * (s.refl > 0.5 ? 1.0 : 0.0));
         s.diffuse = mix(s.diffuse, 1.0, lod * (s.refl > 0.5 ? 1.0 : 0.0));
     }
-    col = lightSurf(s, p, rd, t < L * 2.5 && (dbg & 1) == 0);
+    col = lightSurf(s, p, rd, t < L * 1.5 && (dbg & 1) == 0);
     float fres = s.refl + (1.0 - s.refl) * pow(clamp(1.0 - dot(-rd, s.n), 0.0, 1.0), 5.0) * (s.refl > 0.05 ? 0.6 : 0.1);
     fres *= 1.0 - lod;
     // Real reflection rays only for mirrors (chrome, gold, chrome ship parts). Glossy paint and the
     // beams reflect a cheap sky/haze estimate instead: it looks the same and halves the frame cost.
-    bool mirror = (h.mat == MAT_CHROME || h.mat == MAT_GOLD || (h.mat == MAT_PLAYER && s.refl > 0.8)) && t < L * 2.0;
+    bool mirror = (h.mat == MAT_CHROME || h.mat == MAT_GOLD || (h.mat == MAT_PLAYER && s.refl > 0.8)) && t < L * 1.25;
     if (fres > 0.03 && !mirror) {
         vec3 rr = reflect(rd, s.n);
         vec3 env = fogged(skyColor(rr, false), rr, L * 1.2 + t) * 0.85;
@@ -592,7 +452,7 @@ bool shadeRange(vec3 ro, vec3 rd, float t0, float t1, int dbg, out vec3 col, out
         vec3 rr = reflect(rd, s.n);
         Hit h2;
         vec3 rc;
-        float rmax = S.misc.z > 0.5 ? L * 1.5 : L * 0.75;
+        float rmax = S.misc.z > 0.5 ? L : L * 0.5;
         if (traceGrid(p + s.n * 0.01, rr, rmax, false, h2)) {
             vec3 p2 = p + s.n * 0.01 + rr * h2.t;
             Surf s2 = material(h2, p2, rr);
@@ -608,42 +468,27 @@ bool shadeRange(vec3 ro, vec3 rd, float t0, float t1, int dbg, out vec3 col, out
         col = mix(col, rc * (metal ? s.albedo : vec3(1)), clamp(fres, 0.0, 1.0));
     }
     col = fogged(col, rd, t);
-    return true;
+    return col;
 }
 
 void main() {
     L = S.lat[0].w;
     vec2 ndc = uv * 2.0 - 1.0;
-    vec3 rd = normalize(S.cam_fwd.xyz + S.cam_right.xyz * ndc.x * S.cam_right.w - S.cam_up.xyz * ndc.y * S.cam_up.w);
+    vec3 rd = pixelRay(uv);
     vec3 ro = S.cam_pos.xyz;
     float maxDist = S.sun.w;
     int dbg = S.hud.w;
-    if ((dbg & 4) != 0) maxDist *= 0.5;
-    // Two layers: copies beyond FAR_SPLIT rooms (already in haze) are traced at half resolution by a
-    // first pass (pc.mode 1) into farTex; this full-resolution pass traces only the near part and falls
-    // back to that layer. The layer contains everything past the split, so it can be filtered freely.
-    float split = (dbg & 16) != 0 ? maxDist : min(L * FAR_SPLIT, maxDist);
-    if ((dbg & 128) != 0) { Hit hh; bool hit = traceGrid(ro, rd, maxDist, false, hh); outColor = vec4(hit ? hh.n * 0.5 + 0.5 : vec3(0), 1); return; }
+    uvec2 v = texelFetch(visTex, ivec2(gl_FragCoord.xy), 0).xy;
+    if ((dbg & 256) != 0) { outColor = vec4(v.y == 0xFFFFFFFFu ? 0.0 : fract(uintBitsToFloat(v.x) / 64.0)); return; }
+    Hit h;
     vec3 col;
     float total;
-    if (pc.mode == 1) {
-        if (!shadeRange(ro, rd, split, maxDist, dbg, col, total)) col = skyColor(rd, true);
-        outColor = vec4(col, 1.0);
-        if ((dbg & 32) != 0) outColor = vec4(gSteps, gTests, 0, 1);
-        return;
-    }
-    if (!shadeRange(ro, rd, 0.0, split, dbg, col, total)) {
+    if (visHit(v, ro, rd, h) && h.t < maxDist) {
+        col = shadeHit(h, ro, rd, dbg);
+        total = h.t;
+    } else {
+        col = skyColor(rd, true);
         total = maxDist * 4.0;
-        col = split < maxDist ? texture(farTex, uv).rgb : skyColor(rd, true);
-    }
-    if ((dbg & 8) != 0) { outColor = vec4(col, 1); return; }
-    if ((dbg & 64) != 0) { outColor = vec4(gSph / 1024.0, gSeg / 1024.0, gBox / 1024.0, 1); return; }
-    if ((dbg & 32) != 0) {
-        // work per screen pixel: this pass plus the far layer's share
-        vec2 ratio = vec2(textureSize(farTex, 0)) / S.res.xy;
-        vec2 far = split < maxDist ? texture(farTex, uv).rg * ratio.x * ratio.y : vec2(0);
-        outColor = vec4((gSteps + far.x) / 1024.0, (gTests + far.y) / 2048.0, 0, 1);
-        return;
     }
     if (S.counts.w > 0) col += flashGlow(ro, rd, total);
     col += trailGlow(rd, total);

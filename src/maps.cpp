@@ -231,6 +231,7 @@ void map_build(int i) {
     G.nStatic = G.nBoxes = 0;
     MAPS[G.map].build();
     G.maxDist = LAT.scale * VIEW_TILES;
+    lat_build_images(G.maxDist);
     // the room's edges become chrome beams, cut into short pieces for the occupancy grid
     G.nseg = 0;
     float piece = LAT.scale / 6;
