@@ -8,7 +8,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/opt/potark/bin/potark_server -port 27600 -bots 5 -name "Potark"
+ExecStart=/opt/potark/bin/potark_server -port 27600 -bots 0 -name "Potark"
 Restart=always
 RestartSec=2
 DynamicUser=yes

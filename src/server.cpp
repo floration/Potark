@@ -210,7 +210,7 @@ static void usage() {
 }
 
 int main(int argc, char **argv) {
-    int port = DEFAULT_PORT, bots = 5;
+    int port = DEFAULT_PORT, bots = 0;
     float skill = 0.5f;
     bool local = false;
     int map = 0;

@@ -92,7 +92,7 @@ The dedicated server is headless and needs only a C++17 compiler:
 
 ```
 ./build_server.sh                      # Linux: build/potark_server
-build/potark_server -port 27600 -bots 5
+build/potark_server -port 27600
 ```
 
 On Windows, `build.bat` also builds `build\PotarkServer.exe`. Join with:
