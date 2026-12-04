@@ -24,7 +24,20 @@ static const v3 PCOLS[] = {{0.20f, 0.85f, 1.00f}, {1.00f, 0.35f, 0.25f}, {0.45f,
 // lattice images already folded in. Rays walk this grid with a DDA in lattice coordinates; the sub-cell
 // index is taken modulo GN, so the walk wraps through the room's faces by itself. The renderer uses
 // the very same grid (main.cpp uploads it).
-static void grid_insert(v3 c, v3 half, int word, uint32_t bit) {
+// Marks the sub-cells overlapping an object. The lattice-space bounding box is only a candidate range:
+// each candidate sub-cell is kept only if its centre lies within reach (object distance + the sub-cell's
+// circumradius), which matters a lot for skewed lattices where those boxes get fat.
+// dist(p) = distance from point p (world, unwrapped) to the object at its image near c.
+template <class Dist>
+static void grid_insert(v3 c, v3 half, int word, uint32_t bit, Dist dist) {
+    static float subR = -1;
+    static v3 lastB0;
+    if (subR < 0 || len2(lastB0 - LAT.b[0]) > 1e-6f) {
+        subR = 0;
+        for (int k = 0; k < 4; k++)
+            subR = maxf(subR, len(lat_p(v3(k & 1 ? 0.5f : -0.5f, k & 2 ? 0.5f : -0.5f, 0.5f) / (float)GN)));
+        lastB0 = LAT.b[0];
+    }
     v3 uc = lat_u(c);
     int a0[3], a1[3];
     for (int i = 0; i < 3; i++) {
@@ -35,8 +48,11 @@ static void grid_insert(v3 c, v3 half, int word, uint32_t bit) {
     }
     for (int z = a0[2]; z <= a1[2]; z++)
         for (int y = a0[1]; y <= a1[1]; y++)
-            for (int x = a0[0]; x <= a1[0]; x++)
+            for (int x = a0[0]; x <= a1[0]; x++) {
+                v3 sc = lat_p(v3((x + 0.5f) / GN, (y + 0.5f) / GN, (z + 0.5f) / GN));
+                if (dist(sc) > subR) continue;
                 G.grid[((z & (GN - 1)) * GN + (y & (GN - 1))) * GN + (x & (GN - 1))][word] |= bit;
+            }
 }
 
 void game_build_spatial() {
@@ -57,13 +73,37 @@ void game_build_spatial() {
     for (int i = 0; i < n; i++) {
         // players get slack so the grid stays valid while they move between rebuilds
         float r = G.sph[i].r + (G.sph[i].player >= 0 ? 1.0f : 0.01f);
-        grid_insert(G.sph[i].c, v3(r), i >> 5, 1u << (i & 31));
+        v3 sc = G.sph[i].c;
+        grid_insert(sc, v3(r), i >> 5, 1u << (i & 31), [&](v3 p) { return len(p - sc) - r; });
     }
-    for (int i = 0; i < G.nBoxes; i++) grid_insert(G.boxes[i].c, G.boxes[i].h + v3(0.01f), 2, 1u << i);
+    for (int i = 0; i < G.nBoxes; i++) {
+        const BoxObj &b = G.boxes[i];
+        grid_insert(b.c, b.h + v3(0.01f), 2, 1u << i, [&](v3 p) {
+            v3 d = p - b.c;
+            v3 q(maxf(fabsf(d.x) - b.h.x, 0), maxf(fabsf(d.y) - b.h.y, 0), maxf(fabsf(d.z) - b.h.z, 0));
+            return len(q) - 0.01f;
+        });
+    }
     for (int i = 0; i < G.nseg; i++) {
         v3 a = G.segA[i], b = G.segB[i];
         v3 mid = (a + b) * 0.5f, h = v3(fabsf(b.x - a.x), fabsf(b.y - a.y), fabsf(b.z - a.z)) * 0.5f + v3(LATTICE_R + 0.01f);
-        grid_insert(mid, h, 3 + (i >> 5), 1u << (i & 31));
+// beams are voxelised along their length: only the sub-cells the tube actually passes through
+        (void)mid; (void)h;
+        int n = (int)ceilf(len(b - a) / 0.4f) + 1;
+        const float r = LATTICE_R + 0.3f;
+        for (int k = 0; k <= n; k++) {
+            v3 u = lat_u(lerp(a, b, (float)k / n));
+            int lo[3], hi[3];
+            for (int ax = 0; ax < 3; ax++) {
+                float e = (fabsf(LAT.inv[ax].x) + fabsf(LAT.inv[ax].y) + fabsf(LAT.inv[ax].z)) * r;
+                lo[ax] = (int)floorf((u[ax] - e) * GN);
+                hi[ax] = (int)floorf((u[ax] + e) * GN);
+            }
+            for (int z = lo[2]; z <= hi[2]; z++)
+                for (int y = lo[1]; y <= hi[1]; y++)
+                    for (int x = lo[0]; x <= hi[0]; x++)
+                        G.grid[((z & (GN - 1)) * GN + (y & (GN - 1))) * GN + (x & (GN - 1))][3 + (i >> 5)] |= 1u << (i & 31);
+        }
     }
 }
 

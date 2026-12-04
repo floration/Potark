@@ -7,6 +7,9 @@
 
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 outColor;
+layout(push_constant) uniform PC { int mode; } pc;   // 0: main pass, 1: far layer
+layout(binding = 2) uniform sampler2D farTex;
+#define FAR_SPLIT 2.5
 
 #define MAXS 64
 #define MAXB 24
@@ -14,6 +17,7 @@ layout(location = 0) out vec4 outColor;
 #define MAXF 16
 #define TEXTU4 600
 #define MAXSEG 160
+#define GN 8
 
 layout(std140, binding = 0) uniform Scene {
     vec4 cam_pos;    // xyz camera (cell coords), w = L
@@ -39,9 +43,34 @@ layout(std140, binding = 0) uniform Scene {
     uvec4 text[TEXTU4];
     vec4 lat[3];       // lattice basis vectors; lat[0].w = room scale
     vec4 latinv[3];    // rows of the inverse basis
-    vec4 segs[MAXSEG * 2]; // room-edge beams: a, b
-    uvec4 grid[1024];  // per sub-cell: (sph lo, sph hi, boxes, beams 0) (beams 1..4)
 } S;
+layout(std430, binding = 1) readonly buffer SceneB {
+    vec4 cam_pos;    // xyz camera (cell coords), w = L
+    vec4 cam_right;  // xyz, w = tan(half fov x)
+    vec4 cam_up;     // xyz, w = tan(half fov y)
+    vec4 cam_fwd;    // xyz, w = time
+    vec4 sun;        // xyz direction to sun, w = max view distance
+    vec4 res;        // render w, h, output w, output h
+    ivec4 counts;    // spheres, boxes, trails, flashes
+    ivec4 hud;       // text cols, rows, glyph pixel scale, own sphere index (-1 none)
+    vec4 hudcol;     // reload fraction, red flash, hit marker, dead overlay
+    vec4 misc;       // x lattice radius, y fog density, z quality (0 low,1 high), w zoom
+    vec4 spheres[MAXS]; // center, radius
+    vec4 smat[MAXS];    // rgb, material
+    vec4 sext[MAXS];    // facing dir (players), w extra
+    vec4 boxes[MAXB * 2];
+    vec4 bmat[MAXB];
+    vec4 trails[MAXT * 2]; // start (camera relative, unwrapped) + alpha, end + width
+    vec4 tcol[MAXT];
+    vec4 flashes[MAXF];    // pos (cell), radius
+    vec4 fcol[MAXF];       // rgb, intensity
+    uvec4 font[32];
+    uvec4 text[TEXTU4];
+    vec4 lat[3];       // lattice basis vectors; lat[0].w = room scale
+    vec4 latinv[3];    // rows of the inverse basis
+    vec4 segs[MAXSEG * 2]; // room-edge beams: a, b
+    uvec4 grid[GN * GN * GN * 2];  // per sub-cell: (sph lo, sph hi, boxes, beams 0) (beams 1..4)
+} B;
 
 #define MAT_CHROME 0
 #define MAT_GLOSSY 1
@@ -54,6 +83,7 @@ layout(std140, binding = 0) uniform Scene {
 #define MAT_LATTICE 8
 
 float L;
+float gSteps = 0.0, gTests = 0.0, gSph = 0.0, gSeg = 0.0, gBox = 0.0;   // profiling counters (dbg 32)
 
 struct Hit {
     float t;      // distance within the current cell segment
@@ -77,6 +107,11 @@ float vnoise(vec3 p) {
     float e = hash13(i + vec3(0, 0, 1)), f1 = hash13(i + vec3(1, 0, 1)), g = hash13(i + vec3(0, 1, 1)), h = hash13(i + vec3(1, 1, 1));
     return mix(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), mix(mix(e, f1, f.x), mix(g, h, f.x), f.y), f.z);
 }
+float fbm3(vec3 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 3; i++) { s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
+    return s * 1.143;
+}
 float fbm(vec3 p) {
     float s = 0.0, a = 0.5;
     for (int i = 0; i < 5; i++) { s += a * vnoise(p); p = p * 2.03 + 17.1; a *= 0.5; }
@@ -93,7 +128,7 @@ vec3 skyColor(vec3 rd, bool withSun) {
     vec3 c = y > 0.0 ? mix(horizon, zenith, pow(y, 0.55)) : mix(horizon, below, pow(-y, 0.6));
     float sdot = max(dot(rd, sd), 0.0);
     c += vec3(1.0, 0.78, 0.45) * pow(sdot, 8.0) * 0.35;
-    if (y > 0.02) {
+    if (withSun && y > 0.02) {  // clouds only where the sky itself is seen (fog colour skips them)
         vec2 q = rd.xz / (y + 0.12) * 1.6;
         float cl = fbm(vec3(q, S.cam_fwd.w * 0.01));
         cl = smoothstep(0.48, 0.75, cl);
@@ -205,7 +240,6 @@ float iShip(vec3 roW, vec3 rdW, vec3 c, vec4 q, out vec3 nW, out float part) {
 // CPU every frame, already wrapped). A 3D DDA walks the ray through unwrapped sub-cell coordinates in
 // lattice space and looks the masks up modulo GN, so the walk wraps through the room's faces by itself.
 // In each sub-cell the image of an object nearest to that sub-cell is tested, so every copy comes free.
-#define GN 8
 
 vec3 toU(vec3 p) { return vec3(dot(S.latinv[0].xyz, p), dot(S.latinv[1].xyz, p), dot(S.latinv[2].xyz, p)); }
 vec3 fromU(vec3 u) { return S.lat[0].xyz * u.x + S.lat[1].xyz * u.y + S.lat[2].xyz * u.z; }
@@ -222,12 +256,16 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
     h.t = 1e30;
     bool found = false;
     float lr = S.misc.x;
+    ivec4 mbKey = ivec4(-1);
+    vec4 mbT = vec4(0);
+    int mbNext = 0;
     for (int it = 0; it < 600; it++) {
+        gSteps += 1.0;
         float tExit = min(min(tMax.x, tMax.y), tMax.z);
         float tLim = min(tExit, maxDist);
         ivec3 m = cell & (GN - 1);
         int gi = ((m.z * GN + m.y) * GN + m.x) * 2;
-        uvec4 m0 = S.grid[gi], m1 = S.grid[gi + 1];
+        uvec4 m0 = B.grid[gi], m1 = B.grid[gi + 1];
         if ((m0.x | m0.y | m0.z | m0.w | m1.x | m1.y | m1.z | m1.w) != 0u) {
             vec3 usc = (vec3(cell) + 0.5) / float(GN);
             for (int w = 0; w < 2; w++) {
@@ -236,22 +274,23 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
                     int b = findLSB(bits);
                     bits &= bits - 1u;
                     int i = w * 32 + b;
-                    vec4 s = S.spheres[i];
+                    gTests += 1.0; gSph += 1.0;
+                    vec4 s = B.spheres[i];
                     vec3 c = s.xyz + imageOff(usc, s.xyz);
-                    int mat = int(S.smat[i].w);
+                    int mat = int(B.smat[i].w);
                     if (mat == MAT_PLAYER) {
                         // the camera sits inside its own ship: skip that one image, keep all the others
                         if (dot(ro - c, ro - c) < s.w * s.w) continue;
                         if (iSphere(ro, rd, c, s.w) < 0.0) continue;
                         vec3 sn;
                         float part;
-                        float t = iShip(ro, rd, c, S.sext[i], sn, part);
+                        float t = iShip(ro, rd, c, B.sext[i], sn, part);
                         if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
                             h.t = t;
                             h.n = sn;
                             h.mat = MAT_PLAYER;
-                            h.col = S.smat[i].rgb;
-                            h.ext = vec4(part, fract(S.smat[i].w) * 2.0, 0.0, 0.0);
+                            h.col = B.smat[i].rgb;
+                            h.ext = vec4(part, fract(B.smat[i].w) * 2.0, 0.0, 0.0);
                             h.center = c;
                             found = true;
                         }
@@ -262,8 +301,8 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
                         h.t = t;
                         h.n = normalize(ro + rd * t - c);
                         h.mat = mat;
-                        h.col = S.smat[i].rgb;
-                        h.ext = S.sext[i];
+                        h.col = B.smat[i].rgb;
+                        h.ext = B.sext[i];
                         h.center = c;
                         found = true;
                     }
@@ -273,15 +312,16 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
             while (bb != 0u) {
                 int i = findLSB(bb);
                 bb &= bb - 1u;
-                vec3 bc = S.boxes[i * 2].xyz;
+                gTests += 1.0; gBox += 1.0;
+                vec3 bc = B.boxes[i * 2].xyz;
                 vec3 c = bc + imageOff(usc, bc);
                 vec3 n;
-                float t = iBox(ro, rd, c, S.boxes[i * 2 + 1].xyz, n);
+                float t = iBox(ro, rd, c, B.boxes[i * 2 + 1].xyz, n);
                 if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
                     h.t = t;
                     h.n = n;
-                    h.mat = int(S.bmat[i].w);
-                    h.col = S.bmat[i].rgb;
+                    h.mat = int(B.bmat[i].w);
+                    h.col = B.bmat[i].rgb;
                     h.ext = vec4(bc, 0.0);  // canonical centre: checkers line up across the wrap
                     h.center = c;
                     found = true;
@@ -293,17 +333,31 @@ bool traceGrid(vec3 ro, vec3 rd, float maxDist, bool anyHit, out Hit h) {
                 while (bits != 0u) {
                     int i = w * 32 + findLSB(bits);
                     bits &= bits - 1u;
-                    vec3 a = S.segs[i * 2].xyz, b = S.segs[i * 2 + 1].xyz;
-                    vec3 off = imageOff(usc, (a + b) * 0.5);
-                    vec3 n;
-                    float t = iCapsule(ro, rd, a + off, b + off, lr, n);
+                    vec3 a = B.segs[i * 2].xyz, b = B.segs[i * 2 + 1].xyz;
+                    vec3 ki = round(usc - toU((a + b) * 0.5));
+                    // mailbox: rays that run along a beam meet the same piece in many sub-cells
+                    int key = i * 4096 + int(ki.x + 8.0) * 256 + int(ki.y + 8.0) * 16 + int(ki.z + 8.0);
+                    float t;
+                    int slot = -1;
+                    for (int q = 0; q < 4; q++) if (mbKey[q] == key) slot = q;
+                    if (slot >= 0) t = mbT[slot];
+                    else {
+                        gTests += 1.0; gSeg += 1.0;
+                        vec3 off = fromU(ki), n;
+                        t = iCapsule(ro, rd, a + off, b + off, lr, n);
+                        mbKey[mbNext] = key;
+                        mbT[mbNext] = t;
+                        mbNext = (mbNext + 1) & 3;
+                    }
                     if (t > 1e-3 && t < h.t && t <= tLim + 1e-3) {
+                        vec3 off = fromU(ki), n;
+                        iCapsule(ro, rd, a + off, b + off, lr, n);
                         h.t = t;
                         h.n = normalize(n);
                         h.mat = MAT_LATTICE;
                         h.col = vec3(0.95, 0.78, 0.42);
                         h.ext = vec4(0);
-                        h.center = (a + b) * 0.5 + off;
+                        h.center = (a + b) * 0.5 + fromU(ki);
                         found = true;
                     }
                 }
@@ -378,12 +432,12 @@ Surf material(Hit h, vec3 pu, vec3 rd) {
         // Bryce-style terrain on a rock: bumpy normal, grass on "up" faces, stone on cliffs, snow on peaks
         vec3 q = (pu - h.center) * 0.45;
         float e = 0.25;
-        float b0 = fbm(q);
-        vec3 grad = vec3(fbm(q + vec3(e, 0, 0)) - b0, fbm(q + vec3(0, e, 0)) - b0, fbm(q + vec3(0, 0, e)) - b0) / e;
+        float b0 = fbm3(q);
+        vec3 grad = vec3(fbm3(q + vec3(e, 0, 0)) - b0, fbm3(q + vec3(0, e, 0)) - b0, fbm3(q + vec3(0, 0, e)) - b0) / e;
         s.n = normalize(h.n - grad * 0.7);
         float up = dot(s.n, vec3(0, 1, 0));
-        vec3 stone = mix(vec3(0.42, 0.36, 0.30), vec3(0.62, 0.55, 0.47), fbm(q * 3.0));
-        vec3 grass = mix(vec3(0.20, 0.38, 0.12), vec3(0.42, 0.52, 0.20), fbm(q * 2.0 + 5.0));
+        vec3 stone = mix(vec3(0.42, 0.36, 0.30), vec3(0.62, 0.55, 0.47), fbm3(q * 3.0));
+        vec3 grass = mix(vec3(0.20, 0.38, 0.12), vec3(0.42, 0.52, 0.20), fbm3(q * 2.0 + 5.0));
         vec3 snow = vec3(0.95, 0.96, 1.0);
         s.albedo = mix(stone, grass, smoothstep(0.35, 0.65, up + (b0 - 0.5) * 0.6));
         float hgt = dot(pu - h.center, vec3(0, 1, 0)) / max(h.ext.w, 1.0);
@@ -467,7 +521,7 @@ vec3 trailGlow(vec3 rd, float tmax) {
 // ---------------- HUD ----------------
 uint textChar(int col, int row) {
     int idx = row * S.hud.x + col;
-    uint w = S.text[idx >> 4][(idx >> 2) & 3];
+    uint w = B.text[idx >> 4][(idx >> 2) & 3];
     return (w >> (8 * (idx & 3))) & 0xFFu;
 }
 bool glyphBit(uint code, int x, int y) {
@@ -475,7 +529,7 @@ bool glyphBit(uint code, int x, int y) {
     if (code < 32u || code > 95u) return false;
     int g = int(code) - 32;
     int wi = g * 2 + (y >= 4 ? 1 : 0);
-    uint w = S.font[wi >> 2][wi & 3];
+    uint w = B.font[wi >> 2][wi & 3];
     int r = y >= 4 ? y - 4 : y;
     return ((w >> (r * 5 + (4 - x))) & 1u) != 0u;
 }
@@ -502,53 +556,94 @@ vec4 hudText(vec2 px) {
     return res;
 }
 
+// Shades what a ray sees between t0 and t1 (distances from the camera). The ray starts at ro + rd * t0,
+// so nothing nearer than t0 can block it. Returns false (and leaves col alone) when it hits nothing.
+bool shadeRange(vec3 ro, vec3 rd, float t0, float t1, int dbg, out vec3 col, out float dist) {
+    Hit h;
+    vec3 o = ro + rd * t0;
+    col = vec3(0);
+    dist = t1;
+    if (!traceGrid(o, rd, t1 - t0, false, h)) return false;
+    float t = h.t + t0;
+    dist = t;
+    vec3 p = o + rd * h.t;
+    Surf s = material(h, p, rd);
+    float lod = smoothstep(L * 1.0, L * 3.0, t);
+    s.spec *= 1.0 - lod;
+    if (lod > 0.0) {
+        // far away: replace mirror detail by an average sky reflection
+        vec3 avg = mix(vec3(0.55, 0.62, 0.78), vec3(0.75, 0.82, 0.95), s.n.y * 0.5 + 0.5);
+        s.albedo = mix(s.albedo, s.albedo * (s.diffuse + s.refl * 1.2) + avg * s.refl * 0.3, lod * (s.refl > 0.5 ? 1.0 : 0.0));
+        s.diffuse = mix(s.diffuse, 1.0, lod * (s.refl > 0.5 ? 1.0 : 0.0));
+    }
+    col = lightSurf(s, p, rd, t < L * 2.5 && (dbg & 1) == 0);
+    float fres = s.refl + (1.0 - s.refl) * pow(clamp(1.0 - dot(-rd, s.n), 0.0, 1.0), 5.0) * (s.refl > 0.05 ? 0.6 : 0.1);
+    fres *= 1.0 - lod;
+    // Real reflection rays only for mirrors (chrome, gold, chrome ship parts). Glossy paint and the
+    // beams reflect a cheap sky/haze estimate instead: it looks the same and halves the frame cost.
+    bool mirror = (h.mat == MAT_CHROME || h.mat == MAT_GOLD || (h.mat == MAT_PLAYER && s.refl > 0.8)) && t < L * 2.0;
+    if (fres > 0.03 && !mirror) {
+        vec3 rr = reflect(rd, s.n);
+        vec3 env = fogged(skyColor(rr, false), rr, L * 1.2 + t) * 0.85;
+        bool metal = h.mat == MAT_LATTICE;
+        col = mix(col, env * (metal ? s.albedo : vec3(1)), clamp(fres, 0.0, 1.0));
+    }
+    if (fres > 0.03 && mirror && (dbg & 2) == 0) {
+        vec3 rr = reflect(rd, s.n);
+        Hit h2;
+        vec3 rc;
+        float rmax = S.misc.z > 0.5 ? L * 1.5 : L * 0.75;
+        if (traceGrid(p + s.n * 0.01, rr, rmax, false, h2)) {
+            vec3 p2 = p + s.n * 0.01 + rr * h2.t;
+            Surf s2 = material(h2, p2, rr);
+            rc = lightSurf(s2, p2, rr, false);
+            if (s2.refl > 0.5) rc = mix(rc, skyColor(reflect(rr, s2.n), true) * s2.albedo, s2.refl * 0.7);
+            rc = fogged(rc, rr, h2.t + t);
+            // distant reflected tiles alias into speckle: fade them to the sky
+            rc = mix(rc, skyColor(rr, false), smoothstep(rmax * 0.3, rmax, h2.t));
+        } else {
+            rc = fogged(skyColor(rr, true), rr, rmax + t);
+        }
+        bool metal = h.mat == MAT_CHROME || h.mat == MAT_GOLD || h.mat == MAT_LATTICE || (h.mat == MAT_PLAYER && s.refl > 0.8);
+        col = mix(col, rc * (metal ? s.albedo : vec3(1)), clamp(fres, 0.0, 1.0));
+    }
+    col = fogged(col, rd, t);
+    return true;
+}
+
 void main() {
     L = S.lat[0].w;
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 rd = normalize(S.cam_fwd.xyz + S.cam_right.xyz * ndc.x * S.cam_right.w - S.cam_up.xyz * ndc.y * S.cam_up.w);
     vec3 ro = S.cam_pos.xyz;
     float maxDist = S.sun.w;
-
-    Hit h;
-    bool hit = traceGrid(ro, rd, maxDist, false, h);
-    float total = hit ? h.t : maxDist * 4.0;
+    int dbg = S.hud.w;
+    if ((dbg & 4) != 0) maxDist *= 0.5;
+    // Two layers: copies beyond FAR_SPLIT rooms (already in haze) are traced at half resolution by a
+    // first pass (pc.mode 1) into farTex; this full-resolution pass traces only the near part and falls
+    // back to that layer. The layer contains everything past the split, so it can be filtered freely.
+    float split = (dbg & 16) != 0 ? maxDist : min(L * FAR_SPLIT, maxDist);
+    if ((dbg & 128) != 0) { Hit hh; bool hit = traceGrid(ro, rd, maxDist, false, hh); outColor = vec4(hit ? hh.n * 0.5 + 0.5 : vec3(0), 1); return; }
     vec3 col;
-    if (hit) {
-        vec3 p = ro + rd * h.t;
-        Surf s = material(h, p, rd);
-        float lod = smoothstep(L * 1.0, L * 3.0, h.t);
-        s.spec *= 1.0 - lod;
-        if (lod > 0.0) {
-            // far away: replace mirror detail by an average sky reflection
-            vec3 avg = mix(vec3(0.55, 0.62, 0.78), vec3(0.75, 0.82, 0.95), s.n.y * 0.5 + 0.5);
-            s.albedo = mix(s.albedo, s.albedo * (s.diffuse + s.refl * 1.2) + avg * s.refl * 0.3, lod * (s.refl > 0.5 ? 1.0 : 0.0));
-            s.diffuse = mix(s.diffuse, 1.0, lod * (s.refl > 0.5 ? 1.0 : 0.0));
-        }
-        col = lightSurf(s, p, rd, h.t < L * 2.5);
-        float fres = s.refl + (1.0 - s.refl) * pow(clamp(1.0 - dot(-rd, s.n), 0.0, 1.0), 5.0) * (s.refl > 0.05 ? 0.6 : 0.1);
-        fres *= 1.0 - lod;
-        if (fres > 0.03) {
-            vec3 rr = reflect(rd, s.n);
-            Hit h2;
-            vec3 rc;
-            float rmax = S.misc.z > 0.5 ? L * 1.5 : L * 0.75;
-            if (traceGrid(p + s.n * 0.01, rr, rmax, false, h2)) {
-                vec3 p2 = p + s.n * 0.01 + rr * h2.t;
-                Surf s2 = material(h2, p2, rr);
-                rc = lightSurf(s2, p2, rr, false);
-                if (s2.refl > 0.5) rc = mix(rc, skyColor(reflect(rr, s2.n), true) * s2.albedo, s2.refl * 0.7);
-                rc = fogged(rc, rr, h2.t + h.t);
-                // distant reflected tiles alias into speckle: fade them to the sky
-                rc = mix(rc, skyColor(rr, false), smoothstep(rmax * 0.3, rmax, h2.t));
-            } else {
-                rc = fogged(skyColor(rr, true), rr, rmax + h.t);
-            }
-            bool metal = h.mat == MAT_CHROME || h.mat == MAT_GOLD || h.mat == MAT_LATTICE || (h.mat == MAT_PLAYER && s.refl > 0.8);
-            col = mix(col, rc * (metal ? s.albedo : vec3(1)), clamp(fres, 0.0, 1.0));
-        }
-        col = fogged(col, rd, h.t);
-    } else {
-        col = skyColor(rd, true);
+    float total;
+    if (pc.mode == 1) {
+        if (!shadeRange(ro, rd, split, maxDist, dbg, col, total)) col = skyColor(rd, true);
+        outColor = vec4(col, 1.0);
+        if ((dbg & 32) != 0) outColor = vec4(gSteps, gTests, 0, 1);
+        return;
+    }
+    if (!shadeRange(ro, rd, 0.0, split, dbg, col, total)) {
+        total = maxDist * 4.0;
+        col = split < maxDist ? texture(farTex, uv).rgb : skyColor(rd, true);
+    }
+    if ((dbg & 8) != 0) { outColor = vec4(col, 1); return; }
+    if ((dbg & 64) != 0) { outColor = vec4(gSph / 1024.0, gSeg / 1024.0, gBox / 1024.0, 1); return; }
+    if ((dbg & 32) != 0) {
+        // work per screen pixel: this pass plus the far layer's share
+        vec2 ratio = vec2(textureSize(farTex, 0)) / S.res.xy;
+        vec2 far = split < maxDist ? texture(farTex, uv).rg * ratio.x * ratio.y : vec2(0);
+        outColor = vec4((gSteps + far.x) / 1024.0, (gTests + far.y) / 2048.0, 0, 1);
+        return;
     }
     if (S.counts.w > 0) col += flashGlow(ro, rd, total);
     col += trailGlow(rd, total);

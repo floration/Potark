@@ -32,7 +32,7 @@ static const uint32_t SPV_FRAG[] =
     F(vkDestroyCommandPool) F(vkAllocateCommandBuffers) F(vkBeginCommandBuffer) F(vkEndCommandBuffer) \
     F(vkResetCommandBuffer) F(vkCmdBeginRenderPass) F(vkCmdEndRenderPass) F(vkCmdBindPipeline) \
     F(vkCmdBindDescriptorSets) F(vkCmdDraw) F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdPipelineBarrier) \
-    F(vkCmdBlitImage) F(vkCmdCopyImageToBuffer) F(vkCreateFence) F(vkDestroyFence) F(vkWaitForFences) \
+    F(vkCmdBlitImage) F(vkCmdCopyImageToBuffer) F(vkCreateFence) F(vkDestroyFence) F(vkCreateSampler) F(vkDestroySampler) F(vkCmdPushConstants) F(vkWaitForFences) \
     F(vkResetFences) F(vkCreateSemaphore) F(vkDestroySemaphore)
 
 #define DECLFN(n) static PFN_##n n;
@@ -65,8 +65,11 @@ static VkSemaphore s_renderDone[MAXIMG];
 static VkPresentModeKHR s_present;
 static bool s_vsync;
 
-static VkRenderPass s_rp;
-static VkPipeline s_pipe;
+static VkRenderPass s_rp, s_rpFar;
+static VkPipeline s_pipe, s_pipeFar;
+static VkSampler s_samp;
+static const VkFormat FAR_FMT = VK_FORMAT_R16G16B16A16_SFLOAT;
+static int s_farDiv = 2, s_curFarDiv = 2;
 static VkPipelineLayout s_layout;
 static VkDescriptorSetLayout s_dsl;
 static VkDescriptorPool s_dpool;
@@ -85,10 +88,16 @@ struct Frame {
     VkImageView offView;
     VkFramebuffer fb;
     uint32_t offW, offH;
+    // far layer: distant copies traced at half resolution, sampled by the main pass
+    VkImage far;
+    VkDeviceMemory farMem;
+    VkImageView farView;
+    VkFramebuffer farFb;
+    uint32_t farW, farH;
 };
 static Frame s_fr[FRAMES];
 static uint32_t s_frame;
-static size_t s_uboSize = 65536;
+static size_t s_uboSize = 512 * 1024;  // scene buffer (the uniform view covers the first 64 KB)
 static float s_curScale = -1;
 
 static uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -96,6 +105,7 @@ static uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags want) {
     vkGetPhysicalDeviceMemoryProperties(s_phys, &mp);
     for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
         if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
+    if (want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) return find_mem(bits, want & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     return 0;
 }
 
@@ -165,6 +175,47 @@ static void destroy_offscreen(Frame &f) {
     if (f.off) vkDestroyImage(s_dev, f.off, NULL);
     if (f.offMem) vkFreeMemory(s_dev, f.offMem, NULL);
     f.fb = 0; f.offView = 0; f.off = 0; f.offMem = 0;
+    if (f.farFb) vkDestroyFramebuffer(s_dev, f.farFb, NULL);
+    if (f.farView) vkDestroyImageView(s_dev, f.farView, NULL);
+    if (f.far) vkDestroyImage(s_dev, f.far, NULL);
+    if (f.farMem) vkFreeMemory(s_dev, f.farMem, NULL);
+    f.farFb = 0; f.farView = 0; f.far = 0; f.farMem = 0;
+}
+
+static bool make_target(VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkRenderPass rp, VkImage *img,
+                        VkDeviceMemory *mem, VkImageView *view, VkFramebuffer *fb) {
+    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = fmt;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = usage;
+    CHECK(vkCreateImage(s_dev, &ii, NULL, img));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(s_dev, *img, &req);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = find_mem(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    CHECK(vkAllocateMemory(s_dev, &ai, NULL, mem));
+    CHECK(vkBindImageMemory(s_dev, *img, *mem, 0));
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = *img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = fmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    CHECK(vkCreateImageView(s_dev, &vi, NULL, view));
+    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = rp;
+    fi.attachmentCount = 1;
+    fi.pAttachments = view;
+    fi.width = w;
+    fi.height = h;
+    fi.layers = 1;
+    CHECK(vkCreateFramebuffer(s_dev, &fi, NULL, fb));
+    return true;
 }
 
 void vkr_render_size(float scale, int *w, int *h) {
@@ -176,39 +227,24 @@ void vkr_render_size(float scale, int *w, int *h) {
 static bool create_offscreen(Frame &f, float scale) {
     int w, h;
     vkr_render_size(scale, &w, &h);
-    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ii.extent = {(uint32_t)w, (uint32_t)h, 1};
-    ii.mipLevels = 1;
-    ii.arrayLayers = 1;
-    ii.samples = VK_SAMPLE_COUNT_1_BIT;
-    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    CHECK(vkCreateImage(s_dev, &ii, NULL, &f.off));
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(s_dev, f.off, &req);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = find_mem(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    CHECK(vkAllocateMemory(s_dev, &ai, NULL, &f.offMem));
-    CHECK(vkBindImageMemory(s_dev, f.off, f.offMem, 0));
-    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = f.off;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = ii.format;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    CHECK(vkCreateImageView(s_dev, &vi, NULL, &f.offView));
-    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fi.renderPass = s_rp;
-    fi.attachmentCount = 1;
-    fi.pAttachments = &f.offView;
-    fi.width = w;
-    fi.height = h;
-    fi.layers = 1;
-    CHECK(vkCreateFramebuffer(s_dev, &fi, NULL, &f.fb));
+    if (!make_target(VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                     s_rp, &f.off, &f.offMem, &f.offView, &f.fb))
+        return false;
     f.offW = w;
     f.offH = h;
+    f.farW = (w + s_farDiv - 1) / s_farDiv;
+    f.farH = (h + s_farDiv - 1) / s_farDiv;
+    if (!make_target(FAR_FMT, f.farW, f.farH, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, s_rpFar,
+                     &f.far, &f.farMem, &f.farView, &f.farFb))
+        return false;
+    VkDescriptorImageInfo di = {s_samp, f.farView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w2 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w2.dstSet = f.ds;
+    w2.dstBinding = 2;
+    w2.descriptorCount = 1;
+    w2.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w2.pImageInfo = &di;
+    vkUpdateDescriptorSets(s_dev, 1, &w2, 0, NULL);
     return true;
 }
 
@@ -324,7 +360,49 @@ bool vkr_init(bool validate, bool vsync) {
             if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR && s_present != VK_PRESENT_MODE_MAILBOX_KHR) s_present = pms[i];
         }
 
-    // render pass for the offscreen target
+    // render passes: the far layer (half resolution, sampled afterwards) and the main offscreen target
+    {
+        VkAttachmentDescription fa = {};
+        fa.format = FAR_FMT;
+        fa.samples = VK_SAMPLE_COUNT_1_BIT;
+        fa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        fa.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        fa.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        fa.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        fa.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        fa.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkAttachmentReference fref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription fsub = {};
+        fsub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        fsub.colorAttachmentCount = 1;
+        fsub.pColorAttachments = &fref;
+        VkSubpassDependency fd[2] = {};
+        fd[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        fd[0].dstSubpass = 0;
+        fd[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        fd[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        fd[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        fd[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        fd[1].srcSubpass = 0;
+        fd[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        fd[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        fd[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        fd[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        fd[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        VkRenderPassCreateInfo fri = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        fri.attachmentCount = 1;
+        fri.pAttachments = &fa;
+        fri.subpassCount = 1;
+        fri.pSubpasses = &fsub;
+        fri.dependencyCount = 2;
+        fri.pDependencies = fd;
+        CHECK(vkCreateRenderPass(s_dev, &fri, NULL, &s_rpFar));
+        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = VK_FILTER_LINEAR;
+        si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        CHECK(vkCreateSampler(s_dev, &si, NULL, &s_samp));
+    }
     VkAttachmentDescription att = {};
     att.format = VK_FORMAT_R8G8B8A8_UNORM;
     att.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -361,25 +439,37 @@ bool vkr_init(bool validate, bool vsync) {
     rpi.pDependencies = dep;
     CHECK(vkCreateRenderPass(s_dev, &rpi, NULL, &s_rp));
 
-    // descriptors: one uniform buffer
-    VkDescriptorSetLayoutBinding b = {};
-    b.binding = 0;
-    b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    b.descriptorCount = 1;
-    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    // descriptors: the scene buffer bound twice, as a uniform buffer (camera and other values every
+    // pixel reads alike) and as a storage buffer (grid and objects, which neighbouring pixels index
+    // differently: the constant cache would serialise those reads)
+    VkDescriptorSetLayoutBinding b[3] = {};
+    b[0].binding = 0;
+    b[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    b[0].descriptorCount = 1;
+    b[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    b[1] = b[0];
+    b[1].binding = 1;
+    b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[2] = b[0];
+    b[2].binding = 2;
+    b[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dli.bindingCount = 1;
-    dli.pBindings = &b;
+    dli.bindingCount = 3;
+    dli.pBindings = b;
     CHECK(vkCreateDescriptorSetLayout(s_dev, &dli, NULL, &s_dsl));
     VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &s_dsl;
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pcr;
     CHECK(vkCreatePipelineLayout(s_dev, &pli, NULL, &s_layout));
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, FRAMES};
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, FRAMES}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES},
+                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, FRAMES}};
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = FRAMES;
-    dpi.poolSizeCount = 1;
-    dpi.pPoolSizes = &ps;
+    dpi.poolSizeCount = 3;
+    dpi.pPoolSizes = ps;
     CHECK(vkCreateDescriptorPool(s_dev, &dpi, NULL, &s_dpool));
 
     // pipeline
@@ -426,6 +516,8 @@ bool vkr_init(bool validate, bool vsync) {
     gpi.layout = s_layout;
     gpi.renderPass = s_rp;
     CHECK(vkCreateGraphicsPipelines(s_dev, 0, 1, &gpi, NULL, &s_pipe));
+    gpi.renderPass = s_rpFar;
+    CHECK(vkCreateGraphicsPipelines(s_dev, 0, 1, &gpi, NULL, &s_pipeFar));
     vkDestroyShaderModule(s_dev, vs, NULL);
     vkDestroyShaderModule(s_dev, fs, NULL);
 
@@ -445,8 +537,12 @@ bool vkr_init(bool validate, bool vsync) {
         CHECK(vkCreateFence(s_dev, &fci, NULL, &f.fence));
         VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         CHECK(vkCreateSemaphore(s_dev, &sci, NULL, &f.acquired));
-        if (!make_buffer(s_uboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &f.ubo, &f.uboMem))
+        // prefer VRAM the CPU can write directly (resizable BAR / the 256 MB window) so the GPU never
+        // reads the scene across PCIe
+        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (!make_buffer(s_uboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, want, &f.ubo,
+                         &f.uboMem))
             return false;
         CHECK(vkMapMemory(s_dev, f.uboMem, 0, s_uboSize, 0, &f.uboMap));
         VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -455,12 +551,16 @@ bool vkr_init(bool validate, bool vsync) {
         dai.pSetLayouts = &s_dsl;
         CHECK(vkAllocateDescriptorSets(s_dev, &dai, &f.ds));
         VkDescriptorBufferInfo dbi = {f.ubo, 0, s_uboSize};
-        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = f.ds;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w.pBufferInfo = &dbi;
-        vkUpdateDescriptorSets(s_dev, 1, &w, 0, NULL);
+        VkDescriptorBufferInfo dbiU = {f.ubo, 0, 65536};
+        VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (int k = 0; k < 2; k++) {
+            w[k].dstSet = f.ds;
+            w[k].dstBinding = k;
+            w[k].descriptorCount = 1;
+            w[k].descriptorType = k == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[k].pBufferInfo = k == 0 ? &dbiU : &dbi;
+        }
+        vkUpdateDescriptorSets(s_dev, 2, w, 0, NULL);
     }
     return true;
 }
@@ -510,9 +610,11 @@ static void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
     fclose(f);
 }
 
-bool vkr_frame(const void *ubo, size_t size, float scale, const char *shotPath) {
+bool vkr_frame(const void *ubo, size_t size, float scale, int farDiv, const char *shotPath) {
+    s_farDiv = farDiv < 1 ? 1 : farDiv;
     if (g_plat.width == 0 || g_plat.height == 0) { plat_sleep_ms(10); return false; }
-    if (!s_swap || g_plat.resized || scale != s_curScale) {
+    if (!s_swap || g_plat.resized || scale != s_curScale || s_farDiv != s_curFarDiv) {
+        s_curFarDiv = s_farDiv;
         if (!rebuild(scale)) { plat_sleep_ms(10); return false; }
     }
     Frame &f = s_fr[s_frame];
@@ -535,6 +637,23 @@ bool vkr_frame(const void *ubo, size_t size, float scale, const char *shotPath) 
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(c, &bi);
+    {
+        VkRenderPassBeginInfo fbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        fbi.renderPass = s_rpFar;
+        fbi.framebuffer = f.farFb;
+        fbi.renderArea.extent = {f.farW, f.farH};
+        vkCmdBeginRenderPass(c, &fbi, VK_SUBPASS_CONTENTS_INLINE);
+        VkViewport fv = {0, 0, (float)f.farW, (float)f.farH, 0, 1};
+        VkRect2D fs = {{0, 0}, {f.farW, f.farH}};
+        vkCmdSetViewport(c, 0, 1, &fv);
+        vkCmdSetScissor(c, 0, 1, &fs);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pipeFar);
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &f.ds, 0, NULL);
+        int mode = 1;
+        vkCmdPushConstants(c, s_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &mode);
+        vkCmdDraw(c, 3, 1, 0, 0);
+        vkCmdEndRenderPass(c);
+    }
     VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = s_rp;
     rbi.framebuffer = f.fb;
@@ -546,6 +665,8 @@ bool vkr_frame(const void *ubo, size_t size, float scale, const char *shotPath) 
     vkCmdSetScissor(c, 0, 1, &sc);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pipe);
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 1, &f.ds, 0, NULL);
+    int mode0 = 0;
+    vkCmdPushConstants(c, s_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &mode0);
     vkCmdDraw(c, 3, 1, 0, 0);
     vkCmdEndRenderPass(c);
 
@@ -614,6 +735,9 @@ void vkr_shutdown() {
     destroy_swapchain();
     vkDestroyCommandPool(s_dev, s_cpool, NULL);
     vkDestroyPipeline(s_dev, s_pipe, NULL);
+    vkDestroyPipeline(s_dev, s_pipeFar, NULL);
+    vkDestroySampler(s_dev, s_samp, NULL);
+    vkDestroyRenderPass(s_dev, s_rpFar, NULL);
     vkDestroyPipelineLayout(s_dev, s_layout, NULL);
     vkDestroyDescriptorPool(s_dev, s_dpool, NULL);
     vkDestroyDescriptorSetLayout(s_dev, s_dsl, NULL);

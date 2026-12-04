@@ -10,6 +10,7 @@
 #include <string.h>
 
 static GpuScene S;
+static int g_dbg;  // shader profiling flags (-dbg N)
 static int s_cols, s_rows;
 
 static void hud_clear() { memset(S.text, ' ', sizeof(S.text)); }
@@ -65,14 +66,13 @@ static void build_scene(const View &view, int rw, int rh, int ow, int oh, int qu
     // spheres and the occupancy grid come from the game's spatial index (same order, same masks)
     game_build_spatial();
     int ns = G.nsph;
-    S.hud[3] = -1;
+    S.hud[3] = g_dbg;
     for (int i = 0; i < ns; i++) {
         const SphRef &s = G.sph[i];
         set4(S.spheres[i], s.c, s.r);
         if (s.player >= 0) {
             // ships: orientation quaternion in ext, spawn glow in the fractional part of the material id
             const Player &p = G.pl[s.player];
-            if (s.player == G.me) S.hud[3] = i;
             set4(S.smat[i], p.col, (float)MAT_PLAYER + 0.49f * clampf(p.spawnGlow, 0, 1));
             S.sext[i][0] = p.rot.x; S.sext[i][1] = p.rot.y; S.sext[i][2] = p.rot.z; S.sext[i][3] = p.rot.w;
         } else {
@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
     settings_load();
     int winW = 1600, winH = 900, frames = 90;
     float scale = 0, smoke = 0;
-    bool vsync = false, validate = false, startLocal = false, shotMenu = false;
+    bool vsync = false, validate = false, startLocal = false, shotMenu = false, bench = false;
     const char *shot = NULL;
     const char *connectTo = NULL;
     bool netbot = false;  // test: a scripted client that flies and fires
@@ -173,6 +173,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-shot") && more) shot = argv[++i];
         else if (!strcmp(a, "-frames") && more) frames = atoi(argv[++i]);
         else if (!strcmp(a, "-local")) startLocal = true;
+        else if (!strcmp(a, "-bench")) bench = true;
+        else if (!strcmp(a, "-dbg") && more) g_dbg = atoi(argv[++i]);
         else if (!strcmp(a, "-map") && more) g_set.map = atoi(argv[++i]) % map_count();
         else if (!strcmp(a, "-menu")) shotMenu = true;
         else if (!strcmp(a, "-connect") && more) connectTo = argv[++i];
@@ -263,7 +265,7 @@ int main(int argc, char **argv) {
         double now = plat_time();
         float dt = (float)(now - last);
         last = now;
-        if (shot) dt = 1.0f / 60.0f;
+        if (shot || bench) dt = 1.0f / 60.0f;  // deterministic runs
         dt = clampf(dt, 0.0f, 0.05f);
 
         // ---- HUD grid geometry (menus need it for mouse hit tests) ----
@@ -460,7 +462,10 @@ int main(int argc, char **argv) {
         }
 
         bool doShot = shot && totalFrames >= frames;
-        vkr_frame(&S, sizeof(S), sc, doShot ? shot : NULL);
+        // far copies: half resolution on high/ultra, quarter on low/medium
+        vkr_frame(&S, sizeof(S), sc, g_set.quality >= 2 ? 2 : 4, doShot ? shot : NULL);
+        // don't hog the GPU while in the background
+        if (!offscreen && !g_plat.focused) plat_sleep_ms(25);
         totalFrames++;
         if (doShot) { printf("saved %s\n", shot); break; }
 
