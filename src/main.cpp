@@ -189,6 +189,7 @@ int main(int argc, char **argv) {
     bool netbot = false;  // test: a scripted client that flies and fires
     int testVote = -1;    // test: vote for this map once joined
     int follow = -1;      // screenshot helper: chase camera on player N
+    bool eyeView = false;
     bool havePos = false, haveLook = false;
     v3 shotPos, shotLook;
     for (int i = 1; i < argc; i++) {
@@ -208,6 +209,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-frames") && more) frames = atoi(argv[++i]);
         else if (!strcmp(a, "-local")) startLocal = true;
         else if (!strcmp(a, "-bench")) bench = true;
+        else if (!strcmp(a, "-psx")) g_set.style = 1;
+        else if (!strcmp(a, "-eye")) eyeView = true;
+        else if (!strcmp(a, "-bryce")) g_set.style = 0;
         else if (!strcmp(a, "-dbg") && more) g_dbg = atoi(argv[++i]);
         else if (!strcmp(a, "-map") && more) g_set.map = atoi(argv[++i]) % map_count();
         else if (!strcmp(a, "-menu")) shotMenu = true;
@@ -305,6 +309,18 @@ int main(int argc, char **argv) {
         // ---- HUD grid geometry (menus need it for mouse hit tests) ----
         int ow = g_plat.width, oh = g_plat.height;
         int gs = oh >= 1400 ? 4 : (oh >= 900 ? 3 : 2);
+        // PSX style: render exactly 640x360 and show it at the largest whole-number scale, centred
+        int psxK = 0, ox = 0, oy = 0;
+        if (g_set.style == 1) {
+            psxK = ow / 640 < oh / 360 ? ow / 640 : oh / 360;
+            if (psxK < 1) psxK = 1;
+            ox = (ow - 640 * psxK) / 2;
+            oy = (oh - 360 * psxK) / 2;
+            ow = 640 * psxK;
+            oh = 360 * psxK;
+            gs = psxK;
+        }
+        vkr_set_pixel_mode(psxK, 640, 360);
         s_cols = (ow > 0 ? ow : 1) / (6 * gs);
         s_rows = (oh > 0 ? oh : 1) / (9 * gs);
         if (s_cols * s_rows > TEXT_CHARS) s_rows = TEXT_CHARS / s_cols;
@@ -313,7 +329,10 @@ int main(int argc, char **argv) {
         // ---- menus ----
         bool menuOpen = menu_screen() != SCR_NONE;
         if (menuOpen) {
-            MenuAction a = menu_frame(in, gs, mode == MODE_ONLINE);
+            Input mi = in;
+            mi.mx -= ox;
+            mi.my -= oy;
+            MenuAction a = menu_frame(mi, gs, mode == MODE_ONLINE);
             if (a == MA_QUIT) break;
             if (a == MA_PLAY_LOCAL) start_local();
             if (a == MA_CONNECT) start_online(g_set.server);
@@ -409,6 +428,11 @@ int main(int argc, char **argv) {
             view.pos = wrap(f.pos - qfwd(f.rot) * back + qup(f.rot) * (back * 0.35f) + qright(f.rot) * 1.6f);
             view.rot = qlook(nearest_delta(view.pos, f.pos), qup(f.rot));
             view.fovX = (follow >= 0 ? 100 : 80) * PI / 180;
+            if (eyeView) {  // screenshot helper: face the player
+                view.pos = wrap(f.pos + qfwd(f.rot) * 4.5f + qright(f.rot) * 1.2f);
+                view.rot = qlook(nearest_delta(view.pos, f.pos), qup(f.rot));
+                view.fovX = 70 * PI / 180;
+            }
         } else if (spectate) view = specView;
         else {
             view.pos = mode == MODE_ONLINE && me.alive ? wrap(me.pos + me.vel * client_pending_dt()) : me.pos;
@@ -420,6 +444,8 @@ int main(int argc, char **argv) {
         int rw, rh;
         float sc = scale > 0 ? scale : qscale[g_set.quality];
         vkr_render_size(sc, &rw, &rh);
+        if (psxK) { rw = 640; rh = 360; }
+        S.style[0] = psxK ? 1 : 0;
         build_scene(view, rw, rh, ow > 0 ? ow : 1, oh > 0 ? oh : 1, g_set.quality, menuOpen ? 1.0f : 0.0f);
 
         // ---- HUD ----

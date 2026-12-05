@@ -14,6 +14,7 @@ struct Settings {
     char name[16];
     char server[64];
     int map;
+    int style;        // 0 Bryce (ray traced), 1 PSX
 };
 extern Settings g_set;
 void settings_load();

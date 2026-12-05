@@ -44,7 +44,7 @@ static const uint32_t SPV_VISN_FRAG[] =
     F(vkDestroyCommandPool) F(vkAllocateCommandBuffers) F(vkBeginCommandBuffer) F(vkEndCommandBuffer) \
     F(vkResetCommandBuffer) F(vkCmdBeginRenderPass) F(vkCmdEndRenderPass) F(vkCmdBindPipeline) \
     F(vkCmdBindDescriptorSets) F(vkCmdDraw) F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdPipelineBarrier) \
-    F(vkCmdBlitImage) F(vkCmdCopyImageToBuffer) F(vkCreateFence) F(vkDestroyFence) F(vkCreateSampler) F(vkDestroySampler) F(vkCmdPushConstants) F(vkWaitForFences) \
+    F(vkCmdBlitImage) F(vkCmdClearColorImage) F(vkCmdCopyImageToBuffer) F(vkCreateFence) F(vkDestroyFence) F(vkCreateSampler) F(vkDestroySampler) F(vkCmdPushConstants) F(vkWaitForFences) \
     F(vkResetFences) F(vkCreateSemaphore) F(vkDestroySemaphore)
 
 #define DECLFN(n) static PFN_##n n;
@@ -240,7 +240,11 @@ static bool make_target(VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags 
     return true;
 }
 
+static int s_pixK, s_pixW, s_pixH, s_curPixK = -1;
+void vkr_set_pixel_mode(int k, int w, int h) { s_pixK = k; s_pixW = w; s_pixH = h; }
+
 void vkr_render_size(float scale, int *w, int *h) {
+    if (s_pixK > 0) { *w = s_pixW; *h = s_pixH; return; }
     int rw = (int)(s_ext.width * scale + 0.5f), rh = (int)(s_ext.height * scale + 0.5f);
     *w = rw < 16 ? 16 : rw;
     *h = rh < 16 ? 16 : rh;
@@ -666,7 +670,8 @@ static void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
 bool vkr_frame(const void *ubo, size_t size, float scale, const int draw[5], const char *shotPath) {
     for (int i = 0; i < 5; i++) s_draw[i] = draw[i];
     if (g_plat.width == 0 || g_plat.height == 0) { plat_sleep_ms(10); return false; }
-    if (!s_swap || g_plat.resized || scale != s_curScale) {
+    if (!s_swap || g_plat.resized || scale != s_curScale || s_pixK != s_curPixK) {
+        s_curPixK = s_pixK;
         if (!rebuild(scale)) { plat_sleep_ms(10); return false; }
     }
     Frame &f = s_fr[s_frame];
@@ -742,8 +747,21 @@ bool vkr_frame(const void *ubo, size_t size, float scale, const int draw[5], con
     blit.srcOffsets[1] = {(int32_t)f.offW, (int32_t)f.offH, 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[1] = {(int32_t)s_ext.width, (int32_t)s_ext.height, 1};
+    VkFilter filter = VK_FILTER_LINEAR;
+    if (s_pixK > 0) {
+        // whole-number scale, centred, black bars around it
+        VkClearColorValue black = {};
+        VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(c, s_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rng);
+        int k = s_pixK, x0 = ((int)s_ext.width - (int)f.offW * k) / 2, y0 = ((int)s_ext.height - (int)f.offH * k) / 2;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        blit.dstOffsets[0] = {x0, y0, 0};
+        blit.dstOffsets[1] = {x0 + (int32_t)f.offW * k, y0 + (int32_t)f.offH * k, 1};
+        filter = VK_FILTER_NEAREST;
+    }
     vkCmdBlitImage(c, f.off, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                   &blit, VK_FILTER_LINEAR);
+                   &blit, filter);
     if (shotBuf) {
         VkBufferImageCopy bc = {};
         bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

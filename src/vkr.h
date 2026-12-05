@@ -9,5 +9,7 @@ bool vkr_init(bool validate, bool vsync);
 // draw = {visible room copies, spheres, boxes, beams, near copies} for the instanced visibility pass.
 bool vkr_frame(const void *ubo, size_t size, float renderScale, const int draw[5], const char *shotPath);
 void vkr_render_size(float renderScale, int *w, int *h);
+// k > 0: render exactly w x h and show it k times larger with nearest filtering, centred (PSX mode).
+void vkr_set_pixel_mode(int k, int w, int h);
 void vkr_shutdown();
 const char *vkr_device_name();

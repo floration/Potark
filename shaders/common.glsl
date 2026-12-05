@@ -34,6 +34,7 @@ layout(std140, binding = 0) uniform Scene {
     vec4 lat[3];       // lattice basis vectors; lat[0].w = room scale
     vec4 latinv[3];    // rows of the inverse basis
     ivec4 vis;         // visible lattice images, spheres, boxes, beams
+    ivec4 style;       // x: 1 = PSX mode
 } S;
 layout(std430, binding = 1) readonly buffer SceneB {
     vec4 cam_pos;    // xyz camera (inside the room), w = room scale
@@ -60,6 +61,7 @@ layout(std430, binding = 1) readonly buffer SceneB {
     vec4 lat[3];       // lattice basis vectors; lat[0].w = room scale
     vec4 latinv[3];    // rows of the inverse basis
     ivec4 vis;
+    ivec4 style;
     vec4 segs[MAXSEG * 2]; // room-edge beams: a, b
     uvec4 grid[GN * GN * GN * 2];  // per sub-cell: (sph lo, sph hi, boxes, beams 0) (beams 1..4)
     vec4 imgs[MAXIMG];     // lattice offsets of the room copies in view, nearest first
@@ -161,34 +163,31 @@ float iCapsule(vec3 ro, vec3 rd, vec3 pa, vec3 pb, float r, out vec3 n) {
     return -1.0;
 }
 
-#define SHIP_SCALE 0.82
-// returns local hit distance; part ids: 0 hull, 1 canopy, 2 pod, 3 exhaust, 4 wing, 5 barrel, 6 muzzle
-float iShip(vec3 roW, vec3 rdW, vec3 c, vec4 q, out vec3 nW, out float part) {
-    vec3 ro = qinvv(q, roW - c) / SHIP_SCALE, rd = qinvv(q, rdW);
-    float best = 1e30;
-    vec3 bn = vec3(0), n;
-    float t;
-    part = 0.0;
-    t = iEllipsoid(ro, rd, vec3(0), vec3(0.62, 0.45, 1.15), n);
-    if (t > 0.0 && t < best) { best = t; bn = n; part = 0.0; }
-    t = iSphere(ro, rd, vec3(0, 0.26, -0.42), 0.36);
-    if (t > 0.0 && t < best) { best = t; bn = normalize(ro + rd * t - vec3(0, 0.26, -0.42)); part = 1.0; }
-    for (int side = -1; side <= 1; side += 2) {
-        float x = float(side) * 1.02;
-        t = iCapsule(ro, rd, vec3(x, -0.08, 0.62), vec3(x, -0.08, -0.55), 0.27, n);
-        if (t > 0.0 && t < best) { best = t; bn = n; part = n.z > 0.55 ? 3.0 : 2.0; }
-        vec3 wn;
-        t = iBox(ro, rd, vec3(float(side) * 0.62, -0.08, 0.12), vec3(0.4, 0.05, 0.34), wn);
-        if (t > 0.0 && t < best) { best = t; bn = wn; part = 4.0; }
-        // tail fins
-        t = iBox(ro, rd, vec3(float(side) * 1.02, 0.25, 0.42), vec3(0.03, 0.22, 0.16), wn);
-        if (t > 0.0 && t < best) { best = t; bn = wn; part = 4.0; }
-    }
-    t = iCapsule(ro, rd, vec3(0, -0.42, 0.3), vec3(0, -0.42, -1.3), 0.09, n);
-    if (t > 0.0 && t < best) { best = t; bn = n; part = n.z < -0.6 ? 6.0 : 5.0; }
-    if (best >= 1e29) return -1.0;
-    nW = normalize(qrotv(q, bn));
-    return best * SHIP_SCALE;
+#define EYE_R 1.3
+// Player model: an eyeball looking along the player's facing (-Z in its frame). Returns the hit
+// distance; part = cosine between the surface normal and the gaze (pupil > iris > white).
+float iShip(vec3 ro, vec3 rd, vec3 c, vec4 q, out vec3 nW, out float part) {
+    float t = iSphere(ro, rd, c, EYE_R);
+    if (t < 0.0) return -1.0;
+    nW = normalize(ro + rd * t - c);
+    part = dot(nW, qrotv(q, vec3(0, 0, -1)));
+    return t;
+}
+
+bool psx() { return S.style.x == 1; }
+
+// PSX-style vertex snapping: an object's centre is snapped to a coarse screen grid (and its distance
+// to coarse steps), so things wobble and jitter as the camera moves, like fixed-point GTE maths.
+vec3 psxSnap(vec3 c) {
+    if (!psx()) return c;
+    vec3 v = c - S.cam_pos.xyz;
+    float z = dot(v, S.cam_fwd.xyz);
+    if (z < 0.5) return c;
+    vec2 ndc = vec2(dot(v, S.cam_right.xyz) / (z * S.cam_right.w), dot(v, S.cam_up.xyz) / (z * S.cam_up.w));
+    vec2 grid = S.res.xy * 0.5;            // one internal pixel
+    ndc = floor(ndc * grid + 0.5) / grid;
+    z = max(0.5, floor(z * 4.0 + 0.5) / 4.0);
+    return S.cam_pos.xyz + (S.cam_fwd.xyz + S.cam_right.xyz * ndc.x * S.cam_right.w + S.cam_up.xyz * ndc.y * S.cam_up.w) * z;
 }
 
 // pixel -> view ray (same mapping in every pass)

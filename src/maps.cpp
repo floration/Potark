@@ -43,13 +43,15 @@ static void orbit(int &n, double t, v3 c, v3 axis, float radius, int count, floa
 // ---------------- 1. Cube (64) ----------------
 static void cube_build() {
     lat_set({64, 0, 0}, {0, 64, 0}, {0, 0, 64});
-    B_({0, 0, 0}, {10, 1.2f, 10}, {0.10f, 0.28f, 0.75f}, MAT_CHECKER);
+    // the test cube: a 16-unit checkerboard block (4 squares a side) dead centre
+    B_({0, 0, 0}, {8, 8, 8}, {0.04f, 0.04f, 0.05f}, MAT_CHECKER);
+    // the deck sits below it, chrome balls on its corners, the gold sphere underneath
+    B_({0, -14, 0}, {10, 1.2f, 10}, {0.10f, 0.28f, 0.75f}, MAT_CHECKER);
     for (int i = 0; i < 4; i++) {
-        float x = (i & 1) ? 7.5f : -7.5f, z = (i & 2) ? 7.5f : -7.5f;
-        B_({x, 6, z}, {1.2f, 4.8f, 1.2f}, {0.92f, 0.88f, 0.80f}, MAT_MARBLE);
-        S_({x, 13, z}, 2.2f, CHROME, MAT_CHROME);
+        float x = (i & 1) ? 8.5f : -8.5f, z = (i & 2) ? 8.5f : -8.5f;
+        S_({x, -10.6f, z}, 2.2f, CHROME, MAT_CHROME);
     }
-    S_({0, -8, 0}, 5, GOLD, MAT_GOLD);
+    S_({0, -23, 0}, 5, GOLD, MAT_GOLD);
     S_({-20, 18, 16}, 8, WHITE, MAT_ROCK);
     S_({20, -20, -18}, 8, WHITE, MAT_ROCK);
     S_({-20, 27.2f, 16}, 1.1f, {1.0f, 0.55f, 0.2f}, MAT_EMISSIVE);

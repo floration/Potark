@@ -11,6 +11,7 @@ layout(location = 0) out vec4 outColor;
 layout(binding = 2) uniform usampler2D visTex;
 
 #include "common.glsl"
+vec2 gPix;   // this pixel in screen ndc (x right, y up)
 
 // ---------------- noise ----------------
 float hash13(vec3 p) {
@@ -216,6 +217,42 @@ bool shadowed(vec3 p, vec3 n) {
 // ---------------- materials ----------------
 struct Surf { vec3 albedo; float refl; float spec; float shin; vec3 emit; vec3 n; float diffuse; };
 
+vec3 gTexPos;       // PSX: affine (screen-linear) texture position for box faces
+bool gUseTexPos = false;
+
+vec2 toScreen(vec3 p) {
+    vec3 v = p - S.cam_pos.xyz;
+    float z = dot(v, S.cam_fwd.xyz);
+    return vec2(dot(v, S.cam_right.xyz) / (z * S.cam_right.w), dot(v, S.cam_up.xyz) / (z * S.cam_up.w));
+}
+// PSX affine mapping: the face is two triangles, and the texture position is interpolated linearly
+// in screen space inside them (no perspective correction), which gives the classic warping.
+bool affineTex(vec3 c, vec3 hs, vec3 n, vec2 pix, out vec3 pos) {
+    vec3 an = abs(n);
+    int ax = an.x > an.y && an.x > an.z ? 0 : (an.y > an.z ? 1 : 2);
+    int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
+    vec3 q[4];
+    for (int i = 0; i < 4; i++) {
+        vec3 o = vec3(0);
+        o[ax] = sign(n[ax]) * hs[ax];
+        o[a1] = (i == 1 || i == 2) ? hs[a1] : -hs[a1];
+        o[a2] = (i >= 2) ? hs[a2] : -hs[a2];
+        q[i] = c + o;
+        if (dot(q[i] - S.cam_pos.xyz, S.cam_fwd.xyz) < 0.3) return false;
+    }
+    vec2 s0 = toScreen(q[0]), s1 = toScreen(q[1]), s2 = toScreen(q[2]), s3 = toScreen(q[3]);
+    for (int tri = 0; tri < 2; tri++) {
+        vec2 A = s0, Bv = tri == 0 ? s1 : s2, C = tri == 0 ? s2 : s3;
+        vec3 PA = q[0], PB = tri == 0 ? q[1] : q[2], PC = tri == 0 ? q[2] : q[3];
+        vec2 e0 = Bv - A, e1 = C - A, e2 = pix - A;
+        float d = e0.x * e1.y - e0.y * e1.x;
+        if (abs(d) < 1e-9) continue;
+        float u = (e2.x * e1.y - e2.y * e1.x) / d, v = (e0.x * e2.y - e0.y * e2.x) / d;
+        if (u >= -0.01 && v >= -0.01 && u + v <= 1.01 || tri == 1) { pos = PA + (PB - PA) * u + (PC - PA) * v; return true; }
+    }
+    return false;
+}
+
 Surf material(Hit h, vec3 pu, vec3 rd) {
     vec3 p = pu - h.center;  // patterns live in the object's own frame, so every copy matches
     Surf s;
@@ -238,7 +275,8 @@ Surf material(Hit h, vec3 pu, vec3 rd) {
     } else if (h.mat == MAT_GLOSSY) {
         s.refl = 0.12; s.spec = 0.9; s.shin = 90.0;
     } else if (h.mat == MAT_CHECKER) {
-        vec3 q = floor((p + h.ext.xyz) / 4.0 + 0.001);
+        vec3 pt = gUseTexPos ? gTexPos - h.center : p;
+        vec3 q = floor((pt + h.ext.xyz) / 4.0 + 0.001);
         float c = mod(q.x + q.y + q.z, 2.0);
         s.albedo = mix(vec3(0.95, 0.95, 0.92), h.col, c);
         s.refl = 0.14; s.spec = 0.8; s.shin = 80.0;
@@ -266,20 +304,21 @@ Surf material(Hit h, vec3 pu, vec3 rd) {
     } else if (h.mat == MAT_EMISSIVE) {
         s.emit = h.col * 2.2; s.diffuse = 0.0; s.refl = 0.0; s.spec = 0.0;
     } else if (h.mat == MAT_PLAYER) {
-        int part = int(h.ext.x + 0.5);
-        float glow = h.ext.y;
-        if (part == 0) {        // hull: glossy enamel in the team colour
-            s.albedo = h.col * 0.8;
-            s.refl = 0.06; s.spec = 1.0; s.shin = 110.0;
-        } else if (part == 1) { // canopy: dark tinted glass
-            s.albedo = vec3(0.03, 0.05, 0.08); s.refl = 0.7; s.spec = 1.0; s.shin = 300.0;
-            s.emit = h.col * 0.25;
-        } else if (part == 2 || part == 5) { // chrome pods and barrel
-            s.albedo = vec3(0.85, 0.87, 0.92); s.refl = 0.85; s.spec = 1.0; s.shin = 200.0; s.diffuse = 0.1;
-        } else if (part == 3 || part == 6) { // exhausts and muzzle glow in team colour
-            s.albedo = h.col; s.emit = h.col * 1.1; s.refl = 0.0; s.spec = 0.0; s.diffuse = 0.2;
-        } else {                // wings and fins: pearl white
-            s.albedo = vec3(0.9, 0.9, 0.86); s.refl = 0.08; s.spec = 0.9; s.shin = 90.0;
+        // eyeball: wet white sclera with faint veins, iris in the player's colour, black pupil
+        float g = h.ext.x, glow = h.ext.y;
+        vec3 lp = (pu - h.center) * 2.2;
+        if (g > 0.965) {                      // pupil
+            s.albedo = vec3(0.005); s.refl = 0.06; s.spec = 1.2; s.shin = 500.0;
+        } else if (g > 0.80) {                // iris: radial streaks, dark limbal ring
+            float k = (g - 0.80) / 0.165;
+            float streak = 0.65 + 0.35 * vnoise(lp * 4.0 + vec3(k * 6.0));
+            s.albedo = h.col * streak * mix(0.3, 1.1, smoothstep(0.0, 0.2, k)) * mix(1.0, 0.45, smoothstep(0.8, 1.0, k));
+            s.refl = 0.12; s.spec = 1.2; s.shin = 400.0;
+        } else {                              // sclera with thin red veins creeping from the back
+            float vn = abs(vnoise(lp * 1.3) - 0.5) + abs(vnoise(lp * 2.9 + 7.0) - 0.5) * 0.5;
+            float vein = (1.0 - smoothstep(0.015, 0.04, vn)) * smoothstep(0.55, -0.3, g);
+            s.albedo = mix(vec3(0.97, 0.95, 0.92), vec3(0.7, 0.08, 0.06), vein * 0.8);
+            s.refl = 0.08; s.spec = 1.0; s.shin = 160.0;
         }
         if (glow > 0.01) s.emit += h.col * 0.9 * glow; // spawn shimmer
     }
@@ -387,7 +426,7 @@ bool visHit(uvec2 v, vec3 ro, vec3 rd, out Hit h) {
     h.ext = vec4(0);
     if (kind == 0) {
         vec4 s = B.spheres[obj];
-        vec3 c = s.xyz + off;
+        vec3 c = psxSnap(s.xyz + off);
         h.center = c;
         h.col = B.smat[obj].rgb;
         h.mat = int(B.smat[obj].w);
@@ -404,7 +443,7 @@ bool visHit(uvec2 v, vec3 ro, vec3 rd, out Hit h) {
         }
     } else if (kind == 1) {
         vec3 bc = B.boxes[obj * 2].xyz;
-        vec3 c = bc + off, n;
+        vec3 c = psxSnap(bc + off), n;
         iBox(ro, rd, c, B.boxes[obj * 2 + 1].xyz, n);
         h.n = n;
         h.mat = int(B.bmat[obj].w);
@@ -412,7 +451,8 @@ bool visHit(uvec2 v, vec3 ro, vec3 rd, out Hit h) {
         h.ext = vec4(bc, 0.0);
         h.center = c;
     } else {
-        vec3 a = B.edges[obj * 2].xyz + off, b = B.edges[obj * 2 + 1].xyz + off, n;
+        vec3 sh = psxSnap((B.edges[obj * 2].xyz + B.edges[obj * 2 + 1].xyz) * 0.5 + off) - ((B.edges[obj * 2].xyz + B.edges[obj * 2 + 1].xyz) * 0.5 + off);
+        vec3 a = B.edges[obj * 2].xyz + off + sh, b = B.edges[obj * 2 + 1].xyz + off + sh, n;
         iCapsule(ro, rd, a, b, S.misc.x, n);
         h.n = normalize(n);
         h.mat = MAT_LATTICE;
@@ -427,6 +467,20 @@ vec3 shadeHit(Hit h, vec3 ro, vec3 rd, int dbg) {
     vec3 col;
     float t = h.t;
     vec3 p = ro + rd * t;
+    if (psx() && h.mat == MAT_CHECKER) {
+        // boxes only (no checker spheres): find the box half size from the canonical centre
+        for (int i = 0; i < S.counts.y; i++)
+            if (all(lessThan(abs(B.boxes[i * 2].xyz - h.ext.xyz), vec3(1e-3))))
+                gUseTexPos = affineTex(h.center, B.boxes[i * 2 + 1].xyz, h.n, gPix, gTexPos);
+    }
+    if (psx() && h.mat != MAT_LATTICE && h.mat != MAT_CHECKER && h.mat != MAT_MARBLE) {
+        // low-poly look: flat-shade the sphere in 12 x 8 facets
+        vec3 n = h.n;
+        float th = atan(n.z, n.x), ph = asin(clamp(n.y, -1.0, 1.0));
+        th = (floor(th / (6.2831853 / 12.0)) + 0.5) * (6.2831853 / 12.0);
+        ph = (floor(ph / (3.14159265 / 8.0)) + 0.5) * (3.14159265 / 8.0);
+        h.n = vec3(cos(ph) * cos(th), sin(ph), cos(ph) * sin(th));
+    }
     Surf s = material(h, p, rd);
     float lod = smoothstep(L * 1.0, L * 3.0, t);
     s.spec *= 1.0 - lod;
@@ -436,18 +490,20 @@ vec3 shadeHit(Hit h, vec3 ro, vec3 rd, int dbg) {
         s.albedo = mix(s.albedo, s.albedo * (s.diffuse + s.refl * 1.2) + avg * s.refl * 0.3, lod * (s.refl > 0.5 ? 1.0 : 0.0));
         s.diffuse = mix(s.diffuse, 1.0, lod * (s.refl > 0.5 ? 1.0 : 0.0));
     }
-    col = lightSurf(s, p, rd, t < L * 1.5 && (dbg & 1) == 0);
+    col = lightSurf(s, p, rd, t < L * 1.5 && (dbg & 1) == 0 && !psx());
     float fres = s.refl + (1.0 - s.refl) * pow(clamp(1.0 - dot(-rd, s.n), 0.0, 1.0), 5.0) * (s.refl > 0.05 ? 0.6 : 0.1);
     fres *= 1.0 - lod;
     // Real reflection rays only for mirrors (chrome, gold, chrome ship parts). Glossy paint and the
     // beams reflect a cheap sky/haze estimate instead: it looks the same and halves the frame cost.
-    bool mirror = (h.mat == MAT_CHROME || h.mat == MAT_GOLD || (h.mat == MAT_PLAYER && s.refl > 0.8)) && t < L * 1.25;
+    bool mirror = (h.mat == MAT_CHROME || h.mat == MAT_GOLD || false) && t < L * 1.25;
+    if (psx()) mirror = false;
     if (fres > 0.03 && !mirror) {
         vec3 rr = reflect(rd, s.n);
         vec3 env = fogged(skyColor(rr, false), rr, L * 1.2 + t) * 0.85;
         bool metal = h.mat == MAT_LATTICE;
         col = mix(col, env * (metal ? s.albedo : vec3(1)), clamp(fres, 0.0, 1.0));
     }
+    if (psx()) mirror = false;   // no ray-traced mirrors on a PlayStation
     if (fres > 0.03 && mirror && (dbg & 2) == 0) {
         vec3 rr = reflect(rd, s.n);
         Hit h2;
@@ -464,7 +520,7 @@ vec3 shadeHit(Hit h, vec3 ro, vec3 rd, int dbg) {
         } else {
             rc = fogged(skyColor(rr, true), rr, rmax + t);
         }
-        bool metal = h.mat == MAT_CHROME || h.mat == MAT_GOLD || h.mat == MAT_LATTICE || (h.mat == MAT_PLAYER && s.refl > 0.8);
+        bool metal = h.mat == MAT_CHROME || h.mat == MAT_GOLD || h.mat == MAT_LATTICE || false;
         col = mix(col, rc * (metal ? s.albedo : vec3(1)), clamp(fres, 0.0, 1.0));
     }
     col = fogged(col, rd, t);
@@ -476,6 +532,7 @@ void main() {
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 rd = pixelRay(uv);
     vec3 ro = S.cam_pos.xyz;
+    gPix = vec2(uv.x * 2.0 - 1.0, -(uv.y * 2.0 - 1.0));
     float maxDist = S.sun.w;
     int dbg = S.hud.w;
     uvec2 v = texelFetch(visTex, ivec2(gl_FragCoord.xy), 0).xy;
@@ -498,6 +555,13 @@ void main() {
     col = col / (1.0 + col * 0.25);
     col = pow(max(col, 0.0), vec3(1.0 / 2.2));
 
+    if (psx()) {
+        // 15-bit colour with the 4x4 ordered dither the PlayStation used
+        ivec2 bp = ivec2(gl_FragCoord.xy) & 3;
+        const float bay[16] = float[16](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
+        float dth = (bay[bp.y * 4 + bp.x] / 16.0 - 0.5) / 31.0 * 1.5;
+        col = floor(clamp(col + dth, 0.0, 1.0) * 31.0 + 0.5) / 31.0;
+    }
     // vignette
     col *= 1.0 - 0.25 * pow(length(ndc) * 0.7, 2.5);
 

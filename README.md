@@ -34,6 +34,15 @@ edges and draws the edges as beams). Seven maps, one per shape (`src/maps.cpp`):
 Pick one on the main menu for local play. The dedicated server rotates maps after every match
 (`-map N` picks the first, `-norotate` stays on it).
 
+## Looks
+
+Players are eyeballs that look where they aim, with the iris in the player's colour. Settings > Style
+switches between **Bryce** (the default: ray-traced shadows and mirrors) and **PSX**: exactly 640x360
+shown at the largest whole-number scale with nearest-neighbour pixels, vertex snapping (object
+positions snap to the pixel grid and wobble), affine texture mapping on box faces, flat-shaded
+facets, no ray-traced mirrors or shadows, and 15-bit colour with ordered dithering. The Cube map has a
+checkerboard test cube at its centre.
+
 ## Rails and wrapping
 
 A rail is hitscan. When it reaches a face of the cube, it is re-cast from the matching point on the

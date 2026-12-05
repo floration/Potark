@@ -7,7 +7,7 @@
 #include <string.h>
 #include <math.h>
 
-Settings g_set = {120.0f, 0.0011f, 2, 5, 0.5f, true, 0.8f, false, "Player", "play.quark.casa", 0};
+Settings g_set = {120.0f, 0.0011f, 2, 5, 0.5f, true, 0.8f, false, "Player", "play.quark.casa", 0, 0};
 static const char *CFG = "potark.cfg";
 
 void settings_load() {
@@ -30,6 +30,7 @@ void settings_load() {
         else if (!strcmp(line, "fullscreen")) g_set.fullscreen = atoi(v) != 0;
         else if (!strcmp(line, "name")) snprintf(g_set.name, sizeof(g_set.name), "%s", v);
         else if (!strcmp(line, "map")) g_set.map = atoi(v);
+        else if (!strcmp(line, "style")) g_set.style = atoi(v) == 1 ? 1 : 0;
         else if (!strcmp(line, "server")) snprintf(g_set.server, sizeof(g_set.server), "%s", v);
     }
     fclose(f);
@@ -42,9 +43,9 @@ void settings_load() {
 void settings_save() {
     FILE *f = fopen(CFG, "w");
     if (!f) return;
-    fprintf(f, "fov=%g\nsens=%g\nquality=%d\nbots=%d\nskill=%g\ntrails=%d\nvolume=%g\nfullscreen=%d\nname=%s\nserver=%s\nmap=%d\n",
+    fprintf(f, "fov=%g\nsens=%g\nquality=%d\nbots=%d\nskill=%g\ntrails=%d\nvolume=%g\nfullscreen=%d\nname=%s\nserver=%s\nmap=%d\nstyle=%d\n",
             g_set.fov, g_set.sens, g_set.quality, g_set.bots, g_set.skill, g_set.trails ? 1 : 0, g_set.volume,
-            g_set.fullscreen ? 1 : 0, g_set.name, g_set.server, g_set.map);
+            g_set.fullscreen ? 1 : 0, g_set.name, g_set.server, g_set.map, g_set.style);
     fclose(f);
 }
 
@@ -209,6 +210,7 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         hud_center(top + 1, "SETTINGS", true);
         static const char *QN[4] = {"LOW (50%)", "MEDIUM (75%)", "HIGH (100%)", "ULTRA (150%)"};
         int n = 0;
+        snprintf(it[n++].label, sizeof(it[0].label), "STYLE           %s", g_set.style ? "PSX (640X360)" : "BRYCE");
         snprintf(it[n++].label, sizeof(it[0].label), "FIELD OF VIEW   %3.0f", g_set.fov);
         snprintf(it[n++].label, sizeof(it[0].label), "SENSITIVITY     %.4f", g_set.sens);
         snprintf(it[n++].label, sizeof(it[0].label), "QUALITY         %s", QN[g_set.quality]);
@@ -219,7 +221,7 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         snprintf(it[n++].label, sizeof(it[0].label), "FULLSCREEN      %s", g_set.fullscreen ? "ON" : "OFF");
         snprintf(it[n++].label, sizeof(it[0].label), "SERVER          %s", g_set.server);
         snprintf(it[n++].label, sizeof(it[0].label), "BACK");
-        for (int i = 0; i < n; i++) it[i].row = top + 3 + i * 2;
+        for (int i = 0; i < n; i++) it[i].row = top + 3 + i * 2 - (i > 0 ? 0 : 0);
         bool left = false;
         int h = list(it, n, in, mcol, mrow, &left);
         int dir = 0;
@@ -228,19 +230,20 @@ MenuAction menu_frame(const Input &in, int glyph, bool online) {
         if (in.pressed[K_LEFT] || in.pressed[K_A]) { h = s_sel; dir = -1; }
         if (in.pressed[K_RIGHT] || in.pressed[K_D]) { h = s_sel; dir = 1; }
         if (in.wheel != 0 && h < 0 && s_sel < n - 1) { h = s_sel; dir = in.wheel > 0 ? 1 : -1; }
-        if (h == 8 && (in.pressed[K_MOUSE1] || in.pressed[K_ENTER])) { menu_show(SCR_ONLINE); return act; }
+        if (h == 9 && (in.pressed[K_MOUSE1] || in.pressed[K_ENTER])) { menu_show(SCR_ONLINE); return act; }
         bool changed = dir != 0 && h >= 0 && h < n - 2;
         if (changed) {
             switch (h) {
-            case 0: g_set.fov = fminf(fmaxf(g_set.fov + 5 * dir, 60), 150); break;
-            case 1: g_set.sens = fminf(fmaxf(g_set.sens + 0.0001f * dir, 0.0002f), 0.0050f); break;
-            case 2: g_set.quality = (g_set.quality + dir + 4) % 4; break;
-            case 3: g_set.bots = (g_set.bots + dir + 12) % 12; break;
-            case 4: g_set.skill = fminf(fmaxf(g_set.skill + 0.1f * dir, 0.0f), 1.0f); break;
-            case 5: g_set.trails = !g_set.trails; break;
-            case 6: g_set.volume = fminf(fmaxf(g_set.volume + 0.1f * dir, 0.0f), 1.0f); break;
-            case 7: g_set.fullscreen = !g_set.fullscreen; plat_toggle_fullscreen(); break;
-            case 8: break;
+            case 0: g_set.style ^= 1; break;
+            case 1: g_set.fov = fminf(fmaxf(g_set.fov + 5 * dir, 60), 150); break;
+            case 2: g_set.sens = fminf(fmaxf(g_set.sens + 0.0001f * dir, 0.0002f), 0.0050f); break;
+            case 3: g_set.quality = (g_set.quality + dir + 4) % 4; break;
+            case 4: g_set.bots = (g_set.bots + dir + 12) % 12; break;
+            case 5: g_set.skill = fminf(fmaxf(g_set.skill + 0.1f * dir, 0.0f), 1.0f); break;
+            case 6: g_set.trails = !g_set.trails; break;
+            case 7: g_set.volume = fminf(fmaxf(g_set.volume + 0.1f * dir, 0.0f), 1.0f); break;
+            case 8: g_set.fullscreen = !g_set.fullscreen; plat_toggle_fullscreen(); break;
+            case 9: break;
             }
             settings_save();
         }

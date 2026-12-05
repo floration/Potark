@@ -27,7 +27,7 @@ void main() {
         c = (a + b) * 0.5;
         r = length(b - a) * 0.5 + S.misc.x;
     }
-    c += off;
+    c = psxSnap(c + off);
     oObj = ivec3(pc.kind, obj, img);
     oBound = vec4(c, r);
     vec3 v = c - S.cam_pos.xyz;
