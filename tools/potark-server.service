@@ -1,0 +1,20 @@
+# systemd unit for a Potark dedicated server.
+# Install: build with ./build_server.sh, copy build/potark_server to /opt/potark/bin/, then
+#   sudo cp tools/potark-server.service /etc/systemd/system/ && sudo systemctl enable --now potark-server
+# Open the UDP port in any firewall (e.g. sudo ufw allow 27600/udp).
+[Unit]
+Description=Potark dedicated server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/potark/bin/potark_server -port 27600 -bots 0 -name "Potark"
+Restart=always
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
